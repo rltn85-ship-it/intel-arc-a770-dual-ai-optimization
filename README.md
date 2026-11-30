@@ -1,2 +1,24 @@
-# intel-arc-a770-dual-ai-optimization
-Dual Intel Arc A770 optimization for Strata, Hermes, SYCL and local LLM inference.
+# Dual Intel Arc A770 AI Optimization
+
+Experimental Strata and Hermes inference optimization on two Intel Arc A770 16 GB GPUs.
+
+## Results (2026-11-30)
+| Benchmark | Baseline | Tuned |
+|---|---:|---:|
+| Prose throughput | 11.14 t/s | 19.34 t/s |
+| Code throughput | 14.00 t/s | 24.27 t/s |
+| Repeated prompt | 71.59 s | 0.93 s |
+| Hermes file task | 220.87 s | 9.83 s |
+
+64,965-token input marker retrieval passed in 2,243.897 seconds. Cold and warm cache measurements are distinct. Throughput is end-to-end, not pure decode. Production deployment is unchanged.
+
+## Environment
+HP Z440, Xeon E5-2673 v4, Ubuntu 22.04.5, Linux 6.18.56, dual Arc A770 16 GB, oneAPI 2026.1. Qwen3.8 Flash Next IQ2_XS.
+
+## Documentation
+- [한국어 기술 보고서](docs/report-ko.md)
+- [Benchmark CSV](benchmarks/results.csv)
+- [Experimental configuration](configs/experimental.md)
+
+## Open issues
+Batch GEMM Level Zero invalid argument; pipeline synchronization overrun; MTP output corruption and numeric output budget; Vulkan device initialization failure. Layer splitting is not tensor parallelism. No validated tensor-parallel speedup is claimed. This initial report does not include the full source patch or exact upstream revision.
