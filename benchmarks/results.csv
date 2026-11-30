@@ -1,0 +1,20 @@
+test,configuration,input_tokens,completion_tokens,wall_seconds,tokens_per_second,status
+prose,single,,, ,11.14,observed
+prose,tuned_dual,,192,9.93,19.34,observed
+code,single,,,,14.00,observed
+code,tuned_dual,,192,7.91,24.27,observed
+numbers,single,,,,18.73,throughput_only
+numbers,tuned_dual,,300,9.84,30.49,throughput_only
+context,8k,7655,,250.081,,marker_pass
+context,16k,15905,,517.962,,marker_pass
+context,32k,31965,,1083.950,,marker_pass
+context,64k,64965,,2243.897,,marker_pass
+prefix,uncached,3236,,71.59,,pass
+prefix,warm_cache,3236,,0.93425,,pass
+hermes_chat,uncached,3410,3,138.22,,pass
+hermes_chat,first_cache_enabled,3410,3,107.37,,pass
+hermes_chat,warm_cache,3410,3,2.42,,pass
+hermes_file,uncached,7041,75,220.87,,pass
+hermes_file,warm_cache,7041,75,9.83,,pass
+hermes_web,uncached,5303,40,245.66,,pass
+hermes_web,partial_cache,5498,40,105.98,,pass
