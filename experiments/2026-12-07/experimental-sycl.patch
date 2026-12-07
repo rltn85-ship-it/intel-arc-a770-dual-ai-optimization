@@ -1,0 +1,190 @@
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -1,3 +1,5 @@
++#include <chrono>
++#include <cstdio>
+ //
+ // MIT license
+ // Copyright (C) 2024 Intel Corporation
+@@ -1077,10 +1079,42 @@
+     free(host_buf);
+ }
+ 
++#ifdef GGML_SYCL_SUPPORT_LEVEL_ZERO_API
++static bool push_native(sycl::queue & src, sycl::queue & dst, void * out, const void * in, size_t n) {
++    static std::atomic<uint64_t> calls{0}, bytes{0}, failures{0};
++    if (src.get_context() != dst.get_context()) { if (++failures == 1) fprintf(stderr,"PUSH_CONTEXT_MISMATCH\n"); return false; }
++    auto c=sycl::get_native<sycl::backend::ext_oneapi_level_zero>(src.get_context());
++    auto d=sycl::get_native<sycl::backend::ext_oneapi_level_zero>(src.get_device());
++    auto peer=sycl::get_native<sycl::backend::ext_oneapi_level_zero>(dst.get_device());
++    ze_bool_t can=0; if(zeDeviceCanAccessPeer(d,peer,&can)!=ZE_RESULT_SUCCESS || !can) return false;
++    ze_command_queue_desc_t desc={ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC,nullptr,0,0,0,ZE_COMMAND_QUEUE_MODE_SYNCHRONOUS,ZE_COMMAND_QUEUE_PRIORITY_NORMAL};
++    struct cached_list { ze_context_handle_t c; ze_device_handle_t d; ze_command_list_handle_t cl; };
++    static thread_local std::vector<cached_list> cache;
++    bool reuse=std::getenv("GGML_SYCL_PUSH_REUSE")!=nullptr;
++    ze_command_list_handle_t cl=nullptr;
++    if(reuse) for(auto & x:cache) if(x.c==c && x.d==d) {cl=x.cl;break;}
++    if(!cl) {
++        if(zeCommandListCreateImmediate(c,d,&desc,&cl)!=ZE_RESULT_SUCCESS) return false;
++        if(reuse) cache.push_back({c,d,cl});
++    }
++    auto r=zeCommandListAppendMemoryCopy(cl,out,in,n,nullptr,0,nullptr);
++    if(!reuse) zeCommandListDestroy(cl);
++    else if(r!=ZE_RESULT_SUCCESS) { zeCommandListDestroy(cl); cache.erase(std::remove_if(cache.begin(),cache.end(),[&](const cached_list & x){return x.cl==cl;}),cache.end()); }
++    if (r==ZE_RESULT_SUCCESS) { auto k=++calls; auto b=(bytes+=n); if(k==1 || k%1024==0) fprintf(stderr,"PUSH_OK calls=%llu bytes=%llu\n",(unsigned long long)k,(unsigned long long)b); } else if(++failures==1) fprintf(stderr,"PUSH_FAIL %x\n",(unsigned)r);
++    return r==ZE_RESULT_SUCCESS;
++}
++#endif
+ static void dev2dev_memcpy(int device_dst, sycl::queue &q_dst, int device_src, sycl::queue &q_src, void *ptr_dst,
+                     const void *ptr_src, size_t size) {
+ 
+ #ifdef GGML_SYCL_SUPPORT_LEVEL_ZERO_API
++    if (std::getenv("GGML_SYCL_P2P_PUSH")) {
++        q_src.wait(); q_dst.wait();
++        if (push_native(q_src,q_dst,ptr_dst,ptr_src,size)) return;
++        memcpy_host_forward(q_dst,q_src,ptr_dst,ptr_src,size); return;
++    }
++#endif
++#ifdef GGML_SYCL_SUPPORT_LEVEL_ZERO_API
+     if (g_ggml_sycl_dev2dev_memcpy == DEV2DEV_MEMCPY_L0) {
+         // Use Level Zero direct copy for dGPU-to-dGPU transfers.
+         const bool l0_copy_supported =
+@@ -8055,6 +8089,15 @@
+     }
+ };
+ 
++#ifdef GGML_SYCL_SUPPORT_LEVEL_ZERO_API
++static void ggml_sycl_comm_exchange_push(ggml_backend_sycl_comm_context * comm, queue_ptr q0, queue_ptr q1,
++    void * dst0, const void * src1, void * dst1, const void * src0, size_t nbytes) {
++    q0->wait(); q1->wait();
++    if (push_native(*q0,*q1,dst1,src0,nbytes) && push_native(*q1,*q0,dst0,src1,nbytes)) return;
++    memcpy_host_forward(*q0,*q1,dst0,src1,nbytes);
++    memcpy_host_forward(*q1,*q0,dst1,src0,nbytes);
++}
++#endif
+ // dst0 <- src1 and dst1 <- src0 through pinned host memory.
+ static void ggml_sycl_comm_exchange_fast(ggml_backend_sycl_comm_context * comm, queue_ptr q0, queue_ptr q1,
+                                          void * dst0, const void * src1, void * dst1, const void * src0,
+@@ -8106,14 +8149,43 @@
+         comm->host_bytes = nbytes;
+     }
+ 
++    if (std::getenv("GGML_SYCL_COMM_CROSS_HOST")) {
++        auto e0=q0->memcpy(comm->host_out[0],src0,nbytes);
++        auto e1=q1->memcpy(comm->host_out[1],src1,nbytes);
++        e0.wait(); e1.wait();
++        auto u0=q0->memcpy(dst0,comm->host_out[1],nbytes);
++        auto u1=q1->memcpy(dst1,comm->host_out[0],nbytes);
++        u0.wait(); u1.wait();
++        return;
++    }
++    if (std::getenv("GGML_SYCL_COMM_PROFILE")) {
++        using C = std::chrono::steady_clock;
++        auto t0=C::now(); q0->wait(); q1->wait(); auto t1=C::now();
++        auto e0=q0->memcpy(comm->host_out[0],src0,nbytes); auto e1=q1->memcpy(comm->host_out[1],src1,nbytes);
++        e0.wait(); e1.wait(); auto t2=C::now();
++        std::memcpy(comm->host_in[0],comm->host_out[1],nbytes); std::memcpy(comm->host_in[1],comm->host_out[0],nbytes); auto t3=C::now();
++        auto u0=q0->memcpy(dst0,comm->host_in[0],nbytes); auto u1=q1->memcpy(dst1,comm->host_in[1],nbytes); u0.wait(); u1.wait(); auto t4=C::now();
++        auto us=[](auto a,auto b){return std::chrono::duration<double,std::micro>(b-a).count();};
++        std::fprintf(stderr,"COMM_PROFILE,%zu,%.3f,%.3f,%.3f,%.3f\n",nbytes,us(t0,t1),us(t1,t2),us(t2,t3),us(t3,t4));
++        return;
++    }
+     sycl::event e0 = q0->memcpy(comm->host_out[0], src0, nbytes);
+     sycl::event e1 = q1->memcpy(comm->host_out[1], src1, nbytes);
++    if (std::getenv("GGML_SYCL_COMM_PIPELINE")) {
++        e1.wait();
++        std::memcpy(comm->host_in[0], comm->host_out[1], nbytes);
++        q0->memcpy(dst0, comm->host_in[0], nbytes);
++        e0.wait();
++        std::memcpy(comm->host_in[1], comm->host_out[0], nbytes);
++        q1->memcpy(dst1, comm->host_in[1], nbytes);
++    } else {
+     e0.wait();
+     e1.wait();
+     std::memcpy(comm->host_in[0], comm->host_out[1], nbytes);
+     std::memcpy(comm->host_in[1], comm->host_out[0], nbytes);
+     q0->memcpy(dst0, comm->host_in[0], nbytes);
+     q1->memcpy(dst1, comm->host_in[1], nbytes);
++    }
+ }
+ 
+ void * ggml_backend_sycl_comm_init(ggml_backend_t * backends, size_t n_backends) try {
+@@ -8144,6 +8216,13 @@
+                        ? ggml_sycl_comm_exchange_fast
+                        : ggml_sycl_comm_exchange;
+ #endif
++#ifdef GGML_SYCL_SUPPORT_LEVEL_ZERO_API
++    fprintf(stderr,"PUSH_CONTEXT equal=%d\n",int(sctx0->stream()->get_context()==sctx1->stream()->get_context()));
++    if (std::getenv("GGML_SYCL_P2P_PUSH") && sctx0->stream()->get_context()==sctx1->stream()->get_context()) {
++        ctx->comm_exchange=ggml_sycl_comm_exchange_push;
++        GGML_LOG_INFO("P2P_PUSH: shared context exchange enabled\n");
++    }
++#endif
+     return ctx;
+ }
+ catch (const sycl::exception &) { return nullptr; }
+@@ -8251,7 +8330,7 @@
+     // NCCL allreduce pattern for n_backends=2.
+     static constexpr int64_t BF16_THRESHOLD = 32768;
+ 
+-    if (nelem < BF16_THRESHOLD) {
++    if (nelem < BF16_THRESHOLD && !std::getenv("GGML_SYCL_COMM_SMALL_BF16")) {
+         // FP32 small path: 4 SYCL submissions per allreduce.
+         float * tmp0 = (float *) buf0;
+         float * tmp1 = (float *) buf1;
+--- a/ggml/src/ggml-sycl/dpct/helper.hpp
++++ b/ggml/src/ggml-sycl/dpct/helper.hpp
+@@ -797,6 +797,10 @@
+         _saved_queue = default_queue();
+       }
+ 
++      static sycl::context push_context(const sycl::device & d) {
++        static sycl::context ctx(d.get_platform().get_devices(sycl::info::device_type::gpu));
++        return ctx;
++      }
+       /// Caller should acquire resource \p m_mutex before calling this
+       /// function.
+       template <class... Properties>
+@@ -806,6 +810,7 @@
+         if (enable_exception_handler) {
+           eh = exception_handler;
+         }
++        if (std::getenv("GGML_SYCL_FORCE_SHARED_CONTEXT")) return create_queue_impl(static_cast<sycl::device>(*this), enable_exception_handler, properties...);
+         _queues.push_back(sycl::queue(
+             *this, eh,
+             sycl::property_list(
+@@ -825,6 +830,10 @@
+         if (enable_exception_handler) {
+           eh = exception_handler;
+         }
++        if (std::getenv("GGML_SYCL_FORCE_SHARED_CONTEXT")) {
++          _queues.emplace_back(push_context(device), device, eh, sycl::property_list(properties...));
++          return _queues.back();
++        }
+         _queues.push_back(sycl::queue(
+             device, eh,
+                         sycl::property_list(
+--- a/ggml/src/ggml-sycl/CMakeLists.txt
++++ b/ggml/src/ggml-sycl/CMakeLists.txt
+@@ -107,16 +107,11 @@
+ 
+ message(STATUS "GGML_SYCL_SUPPORT_LEVEL_ZERO_API ${GGML_SYCL_SUPPORT_LEVEL_ZERO_API}")
+ if (GGML_SYCL_SUPPORT_LEVEL_ZERO_API)
+-    find_package(PkgConfig)
+-    if (PkgConfig_FOUND)
+-        pkg_check_modules(LEVEL_ZERO level-zero)
+-        if (LEVEL_ZERO_FOUND)
+-            target_include_directories(ggml-sycl PRIVATE ${LEVEL_ZERO_INCLUDE_DIRS})
+-            target_link_libraries(ggml-sycl PRIVATE ${LEVEL_ZERO_LINK_LIBRARIES})
+-            target_compile_definitions(ggml-sycl PRIVATE GGML_SYCL_SUPPORT_LEVEL_ZERO_API)
+-            message(STATUS "Level Zero loader found: ${LEVEL_ZERO_LINK_LIBRARIES}")
+-            message(STATUS "Level Zero development headers found: ${LEVEL_ZERO_INCLUDE_DIRS}")
+-        endif()
++    if(TRUE)
++        target_include_directories(ggml-sycl PRIVATE ${LEVEL_ZERO_SDK_INCLUDE})
++        target_link_libraries(ggml-sycl PRIVATE /usr/lib/x86_64-linux-gnu/libze_loader.so.1)
++        target_compile_definitions(ggml-sycl PRIVATE GGML_SYCL_SUPPORT_LEVEL_ZERO_API)
++        message(STATUS "P2P explicit Level Zero SDK enabled")
+     else()
+         # Link against Level Zero loader for direct device memory allocation.
+         # Avoids sycl::malloc_device triggering DMA-buf/TTM system RAM staging
