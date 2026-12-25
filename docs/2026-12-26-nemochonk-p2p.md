@@ -38,3 +38,18 @@ A separate instrumented run sampled two 2,048-token microbatches near each liste
 In the late sample, the down-projection kernel took roughly 12.50 ms per measured layer call at the median, versus 1.59 ms for activation packing and 0.14 ms for scheduling. The fused kernel includes weight decode and DPAS. These figures alone do not separate those two costs.
 
 The same engine rejected NemoChonk tensor split mode at model load, so all inference numbers here are from layer splitting.
+
+## IQ2_XXS down-projection split and sign-fold experiment
+
+The late-prompt device-clock sample covered 28 IQ2_XXS down-projection launches, with one work item measured per launch. Shares of its instrumented K-loop time were **11.11%** for compressed-weight reads and scale setup, **27.30%** for dequantization, **25.91%** for DPAS tile preparation and accumulation, and **35.68%** for the remaining work and measurement overhead. These are samples from one quantization format. They are neither GPU-wide utilization nor isolated hardware throughput.
+
+The [experimental sign-fold patch](../patches/2026-12-26-experimental-iq-sign-fold.patch) computes four sign-byte parity bits together instead of processing each byte separately. It retains the same grid values, scales, FP16 conversion, and XMX accumulation order. Activation packing was unchanged. A CPU check covered all 128 values in each byte position and 10,000 deterministic packed inputs.
+
+| Warmed 62K run | P2P control | P2P plus sign fold |
+|---|---:|---:|
+| First token (s) | 96.69 | 96.80 |
+| Prefill (tok/s) | 657.09 | 656.36 |
+| Decode (tok/s) | 28.06 | 28.09 |
+| Full response (s) | 100.079 | 100.183 |
+
+Both reruns used the same settings with the SYCL persistent compilation cache disabled. All 96 output token IDs and text matched, and both tool-call checks passed. The sign-fold variant yielded no measured end-to-end improvement. The deployed configuration retains the source-queue P2P path without the experimental sign fold.
