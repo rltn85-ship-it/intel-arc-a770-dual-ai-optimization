@@ -1,0 +1,65 @@
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -1,3 +1,4 @@
++#include <chrono>
+ //
+ // MIT license
+ // Copyright (C) 2024 Intel Corporation
+@@ -1138,7 +1139,31 @@
+ 
+ static void dev2dev_memcpy(int device_dst, sycl::queue &q_dst, int device_src, sycl::queue &q_src, void *ptr_dst,
+                     const void *ptr_src, size_t size) {
+-
++    const bool measure = std::getenv("NEMO_P2P_TIMING") != nullptr && device_src != device_dst;
++    const auto started = measure ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
++    auto record = [&](const char * path) {
++        if (measure) {
++            const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - started).count();
++            fprintf(stderr, "NEMO_P2P %s %d %d %zu %.3f\n", path, device_src, device_dst, size, us);
++        }
++    };
++
++    if (device_src != device_dst && std::getenv("NEMO_P2P_PUSH") &&
++        q_src.get_backend() == sycl::backend::ext_oneapi_level_zero &&
++        q_dst.get_backend() == sycl::backend::ext_oneapi_level_zero &&
++        q_src.get_device().is_gpu() && q_dst.get_device().is_gpu()) {
++        if (q_src.get_device().ext_oneapi_can_access_peer(q_dst.get_device(),
++                                                         sycl::ext::oneapi::peer_access::access_supported)) {
++            try {
++                q_src.get_device().ext_oneapi_enable_peer_access(q_dst.get_device());
++                q_src.memcpy(ptr_dst, ptr_src, size).wait_and_throw();
++                record("push-sycl");
++                return;
++            } catch (const sycl::exception &) {
++                // Let the established destination-queue implementation retry.
++            }
++        }
++    }
+ #ifdef GGML_SYCL_SUPPORT_LEVEL_ZERO_API
+     if (g_ggml_sycl_dev2dev_memcpy == DEV2DEV_MEMCPY_L0) {
+         // Use Level Zero direct copy for dGPU-to-dGPU transfers.
+@@ -1156,6 +1181,7 @@
+                 r = zeCommandListAppendMemoryCopy(cl, ptr_dst, ptr_src, size, nullptr, 0, nullptr);
+                 zeCommandListDestroy(cl);
+                 if (r == ZE_RESULT_SUCCESS) {
++                    record("l0-pull");
+                     return;
+                 }
+             }
+@@ -1169,6 +1195,7 @@
+             GGML_SYCL_DEBUG("[SYCL] dev2dev memcpy by SYCL\n");
+             q_dst.get_device().ext_oneapi_enable_peer_access(q_src.get_device());
+             SYCL_CHECK(CHECK_TRY_ERROR(q_dst.memcpy(ptr_dst, ptr_src, size).wait()));
++            record("sycl-dst");
+             return;
+         }
+     }
+@@ -1180,6 +1207,7 @@
+         GGML_SYCL_DEBUG("[SYCL] dev2dev memcpy by host forward for SYCL/L0 fallback\n");
+     }
+     memcpy_host_forward(q_dst, q_src, ptr_dst, ptr_src, size);
++    record("host");
+ }
+ 
+ static bool
+
