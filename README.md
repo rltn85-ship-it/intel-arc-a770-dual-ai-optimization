@@ -15,6 +15,10 @@ Experimental Strata and Hermes inference optimization on two Intel Arc A770 16 G
 ## Environment
 HP Z440, Xeon E5-2673 v4, Ubuntu 22.04.5, Linux 6.18.56, dual Arc A770 16 GB, oneAPI 2026.1. Qwen3.8 Flash Next IQ2_XS.
 
+## December 26 update
+
+The [dual-A770 source-queue P2P report](docs/2026-12-26-nemochonk-p2p.md) covers the 62K layer-split benchmark, post-P2P profiling, and the opt-in SYCL copy patch.
+
 ## Documentation
 - [한국어 기술 보고서](docs/report-ko.md)
 - [Benchmark CSV](benchmarks/results.csv)
