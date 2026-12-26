@@ -1,0 +1,7 @@
+sample,input_tokens,output_tokens,phase,sycl_tps,inferzero_tps,delta_percent,sycl_ms,inferzero_ms,inferzero_gpu0_launches,inferzero_gpu1_launches,equal_output_positions,exact
+short1,2048,96,prefill,873.8238,389.0217,-55.48,2343.722,5264.48744,1322,1275,96,true
+short1,2048,96,decode,34.3101,33.3755,-2.72,2768.862,2846.397577,45980,45790,96,true
+steady,2048,96,prefill,876.611,572.3831,-34.71,2336.27,3578.023076,1322,1275,96,true
+steady,2048,96,decode,34.2945,37.8269,10.3,2770.121,2511.442468,45980,45790,96,true
+long,63488,256,prefill,720.2422,321.0474,-55.43,88148.124,197752.729257,40032,38621,256,true
+long,63488,256,decode,30.1248,28.2869,-6.1,8464.792,9014.768375,123420,122910,256,true

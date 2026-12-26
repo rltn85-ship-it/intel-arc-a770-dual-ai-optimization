@@ -19,6 +19,13 @@ HP Z440, Xeon E5-2673 v4, Ubuntu 22.04.5, Linux 6.18.56, dual Arc A770 16 GB, on
 
 The [dual-A770 source-queue P2P report](docs/2026-12-26-nemochonk-p2p.md) covers the 62K layer-split benchmark, post-P2P profiling, and the opt-in SYCL copy patch.
 
+## December 27 update
+
+- [NemoChonk on two A770s, SYCL vs InferZero](docs/2026-12-27-inferzero.md) · [timings and output hashes](benchmarks/2026-12-27-inferzero.json) · [fixed-length replay tool](tools/nemochonk_replay.py)
+- [Incremental SYCL kernel changes and A/B results](docs/2026-12-27-sycl-abc.md)
+
+These runs used a P620 with a 65,536-token context and 2,048-token prefill chunks. The older Strata results above use a different platform and model.
+
 ## Documentation
 - [한국어 기술 보고서](docs/report-ko.md)
 - [Benchmark CSV](benchmarks/results.csv)

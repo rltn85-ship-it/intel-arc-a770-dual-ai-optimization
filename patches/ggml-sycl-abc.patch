@@ -1,0 +1,249 @@
+--- a/ggml/src/ggml-sycl/fused-gemm-esimd.cpp
++++ b/ggml/src/ggml-sycl/fused-gemm-esimd.cpp
+@@ -1,3 +1,5 @@
++#include <atomic>
++#include <cstdio>
+ #include "fused-gemm-esimd.hpp"
+ 
+ // This file is compiled twice: as itself, it instantiates the Xe-HPG kernels (dpas 8 wide), and
+@@ -1261,6 +1263,7 @@
+     int                       K;
+     ggml_sycl_grouped_gemm_rows         dst_rows;
+     bool narrow_down_tail;
++    bool special;
+ 
+     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+         if constexpr (grouped_gemm_built<A>()) {
+@@ -1287,7 +1290,8 @@
+         if constexpr (F::slm_bytes > 0) {
+             // the format's lookup table; a work-group is one thread, so nothing else writes it
+             slm_init<F::slm_bytes>();
+-            F::init_slm();
++            if (!special || it.get_local_id(0)==0) F::init_slm();
++            if (special) sycl::ext::intel::esimd::barrier();
+         }
+ 
+         const int b0 = t * BN; // the tile's packed-B columns
+@@ -1356,6 +1360,14 @@
+                                   std::is_same_v<block_q_t, block_iq1_m> ||
+                                   std::is_same_v<block_q_t, block_iq3_s> ||
+                                   std::is_same_v<block_q_t, block_iq3_xxs>)) {
++            // B-Line k_ep_prefill_iq_xmx: choose the count of live 8-column groups before DPAS.
++            if constexpr (std::is_same_v<block_q_t,block_iq2_xxs> || std::is_same_v<block_q_t,block_iq2_s>) {
++                if(special && ncols<=8){ compute_columns(std::integral_constant<int,1>{}); return; }
++                if(special && ncols<=16){ compute_columns(std::integral_constant<int,2>{}); return; }
++            }
++            if constexpr (std::is_same_v<block_q_t,block_iq1_s> || std::is_same_v<block_q_t,block_iq1_m> || std::is_same_v<block_q_t,block_iq2_xs> || std::is_same_v<block_q_t,block_iq3_xxs>){
++               if(special && ncols<=16){compute_columns(std::integral_constant<int,2>{});return;}
++            }
+             if (narrow_down_tail && ncols <= 16) {
+                 compute_columns(std::integral_constant<int, 2>{});
+                 return;
+@@ -1400,14 +1412,23 @@
+                                       const ggml_sycl_grouped_gemm_rows & dst_rows,
+                                       int64_t                             n_tiles,
+                                       dpct::queue_ptr                     stream) {
+-    const sycl::nd_range<1> range((size_t) n_tiles * (M / A::MR), 1);
++    // MoE 16 output rows per thread; keep an entire workgroup inside a single expert tile.
++    constexpr bool selected = (A::NW == 8 && A::MR == 16 && (std::is_same_v<block_q_t,block_iq2_xxs> || std::is_same_v<block_q_t,block_iq2_s>)) || (A::NW == 8 && A::MR == 16 && (std::is_same_v<block_q_t,block_iq1_s> || std::is_same_v<block_q_t,block_iq1_m> || std::is_same_v<block_q_t,block_iq2_xs> || std::is_same_v<block_q_t,block_iq3_xxs>));
++    const bool special = selected && ((M==4096 && K==768) || (M==768 && K==4096)) &&
++                         (M/A::MR)%8==0 && n_tiles>=32;
++    if(special){
++        static std::atomic<int> trace{0};
++        if(trace.fetch_add(1,std::memory_order_relaxed)<2)
++          fprintf(stderr,"NEMO4_AC_XMX %s rows=%d K=%d tiles=%lld\n",__PRETTY_FUNCTION__,M,K,(long long)n_tiles);
++    }
++    const sycl::nd_range<1> range((size_t) n_tiles * (M / A::MR), special?8:1);
+     const bool narrow_down_tail = M == 768 && K == 4096 && std::getenv("NEMO_DOWN_TILE16");
+     if (ggml_sycl_grouped_gemm_esimd_mode() == 2) {
+         stream->parallel_for(range, grouped_gemm_esimd_kernel<block_q_t, GGML_SYCL_GROUPED_GEMM_KSPLIT, T, AOS, A>{
+-                                        src0_dd, expert_stride, tiles, packed, dst, M, Npad, K, dst_rows, narrow_down_tail });
++                                        src0_dd, expert_stride, tiles, packed, dst, M, Npad, K, dst_rows, narrow_down_tail, special });
+     } else {
+         stream->parallel_for(range, grouped_gemm_esimd_kernel<block_q_t, 1, T, AOS, A>{
+-                                        src0_dd, expert_stride, tiles, packed, dst, M, Npad, K, dst_rows, narrow_down_tail });
++                                        src0_dd, expert_stride, tiles, packed, dst, M, Npad, K, dst_rows, narrow_down_tail, special });
+     }
+ }
+ 
+--- a/ggml/src/ggml-sycl/mmvq.cpp
++++ b/ggml/src/ggml-sycl/mmvq.cpp
+@@ -1,3 +1,5 @@
++#include <atomic>
++#include <cstdio>
+ #include "mmvq.hpp"
+ 
+ #include "ggml.h"
+@@ -2781,7 +2783,11 @@
+     const size_t expert_weight_stride, const size_t dst_row_stride, const size_t dst_token_stride,
+     const size_t src1_row_stride, const size_t src1_token_stride, const size_t ids_token_stride,
+     dpct::queue_ptr stream) {
+-    const int rows_per_group = ggml_sycl_moe_decode_rows(n_tokens);
++    constexpr bool iq4 = std::is_same_v<block_q_t,block_iq1_m> || std::is_same_v<block_q_t,block_iq1_s> || std::is_same_v<block_q_t,block_iq2_xs> || std::is_same_v<block_q_t,block_iq3_xxs>;
++    const bool special = iq4 && n_tokens==1 && (ncols==768 || ncols==4096);
++    const int rows_per_group=special?(ncols==768?8:4):ggml_sycl_moe_decode_rows(n_tokens);
++    if(special){ static std::atomic<int> marker{0}; if(marker.fetch_add(1,std::memory_order_relaxed)==0)
++      fprintf(stderr,"NEMO4_C_MMVQ %s K=%d\n",__PRETTY_FUNCTION__,ncols); }
+     const int block_num_y = (nrows + rows_per_group - 1) / rows_per_group;
+     const sycl::range<3> block_nums(1, (unsigned) n_experts_used, (unsigned) block_num_y);
+     const sycl::range<3> block_dims((unsigned) n_tokens, rows_per_group, WARP_SIZE);
+@@ -2800,7 +2806,7 @@
+     if constexpr (std::is_same_v<block_q_t, block_iq2_xxs> || std::is_same_v<block_q_t, block_iq2_xs> ||
+                   std::is_same_v<block_q_t, block_iq2_s> || std::is_same_v<block_q_t, block_iq3_xxs> ||
+                   std::is_same_v<block_q_t, block_iq1_s> || std::is_same_v<block_q_t, block_iq1_m>) {
+-        if (n_tokens == 1 && std::getenv("NEMO_MOE_FIXED_COLS")) {
++        if (special || (n_tokens == 1 && std::getenv("NEMO_MOE_FIXED_COLS"))) {
+             if (ncols == 768) {
+                 launch(std::integral_constant<int, 768>{});
+                 return;
+@@ -3096,7 +3102,11 @@
+     const size_t expert_weight_stride, const size_t dst_row_stride, const size_t dst_token_stride,
+     const size_t src1_row_stride, const size_t src1_token_stride, const size_t ids_token_stride,
+     dpct::queue_ptr stream) {
+-    const int rows_per_group = ggml_sycl_moe_decode_rows(n_tokens);
++    constexpr bool iq4 = reorder_vec_dot_q_sycl::gtype == GGML_TYPE_IQ1_M || reorder_vec_dot_q_sycl::gtype == GGML_TYPE_IQ1_S || reorder_vec_dot_q_sycl::gtype == GGML_TYPE_IQ2_XS || reorder_vec_dot_q_sycl::gtype == GGML_TYPE_IQ3_XXS;
++    const bool special = iq4 && n_tokens==1 && (ncols==768 || ncols==4096);
++    const int rows_per_group=special?(ncols==768?8:4):ggml_sycl_moe_decode_rows(n_tokens);
++    if(special){ static std::atomic<int> marker{0}; if(marker.fetch_add(1,std::memory_order_relaxed)==0)
++      fprintf(stderr,"NEMO4_C_MMVQ %s K=%d\n",__PRETTY_FUNCTION__,ncols); }
+     const int block_num_y = (nrows + rows_per_group - 1) / rows_per_group;
+     const sycl::range<3> block_nums(1, (unsigned) n_experts_used, (unsigned) block_num_y);
+     const sycl::range<3> block_dims((unsigned) n_tokens, rows_per_group, WARP_SIZE);
+@@ -3116,7 +3126,7 @@
+                   reorder_vec_dot_q_sycl::gtype == GGML_TYPE_IQ2_XS ||
+                   reorder_vec_dot_q_sycl::gtype == GGML_TYPE_IQ2_S ||
+                   reorder_vec_dot_q_sycl::gtype == GGML_TYPE_IQ3_XXS) {
+-        if (n_tokens == 1 && std::getenv("NEMO_MOE_FIXED_COLS")) {
++        if (special || (n_tokens == 1 && std::getenv("NEMO_MOE_FIXED_COLS"))) {
+             if (ncols == 768) {
+                 launch(std::integral_constant<int, 768>{});
+                 return;
+--- a/ggml/src/ggml-sycl/fattn-sparse.cpp
++++ b/ggml/src/ggml-sycl/fattn-sparse.cpp
+@@ -44,27 +44,23 @@
+         sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(WG)),
+         [=](sycl::nd_item<1> item) {
+             const int64_t i = (int64_t) item.get_global_id(0);
+-            if (i >= n_kv) {
+-                return;
+-            }
+-            // Gather the union once. The output mask still keeps each query's own selection.
+-            bool selected = false;
+-            for (int64_t row = 0; row < n_mask_rows; ++row) {
+-                selected |= sycl::isfinite(static_cast<float>(mask[row * mask_row_stride + i]));
+-            }
+-            if (!selected) {
+-                return;
+-            }
+-
+-            sycl::atomic_ref<int32_t,
+-                             sycl::memory_order::relaxed,
+-                             sycl::memory_scope::device,
+-                             sycl::access::address_space::global_space> ctr(*count);
+-
+-            const int32_t pos = ctr.fetch_add(1);
+-            if (pos < (int32_t) n_kv_g) {
+-                indices[pos] = (int32_t) i;
++            // One reservation per subgroup for Xe-style sparse attention, including padded lanes.
++            auto sg=item.get_sub_group();
++            int32_t take=0;
++            if(i<n_kv) {
++                for(int64_t row=0; row<n_mask_rows; ++row)
++                    take |= (int32_t)sycl::isfinite(static_cast<float>(mask[row*mask_row_stride+i]));
++            }
++            const auto offset=sycl::exclusive_scan_over_group(sg,take,sycl::plus<int32_t>());
++            const auto size=sycl::reduce_over_group(sg,take,sycl::plus<int32_t>());
++            int32_t base=0;
++            if(sg.leader() && size!=0){
++                sycl::atomic_ref<int32_t,sycl::memory_order::relaxed,sycl::memory_scope::device,
++                                 sycl::access::address_space::global_space> ctr(*count);
++                base=ctr.fetch_add(size);
+             }
++            base=sycl::group_broadcast(sg,base);
++            if(take && base+offset<n_kv_g) indices[base+offset]=(int32_t)i;
+         });
+ }
+ 
+@@ -233,12 +229,34 @@
+ 
+     {
+         nemo_decode_timing timing(stream, "kv_gather", dst, true);
++        auto kp=(const uint8_t*)K->data;
++        auto vp=(const uint8_t*)V->data;
++        const size_t k1=K->nb[1], k2=K->nb[2], v1=V->nb[1], v2=V->nb[2];
++        const bool fast=((k_row|v_row|k1|k2|v1|v2|uintptr_t(kp)|uintptr_t(vp)|uintptr_t(d_K)|uintptr_t(d_V))&15)==0;
++        static std::atomic<bool> marked{false};
++        if(!marked.exchange(true)) fprintf(stderr,"NEMO4_B_DSA compact fused=%d k=%zu v=%zu\n",(int)fast,k_row,v_row);
++        if(fast){
++            const size_t kw=k_row/16, vw=v_row/16;
++            stream->parallel_for(sycl::range<3>((size_t)n_head_k,(size_t)n_kv_g,kw+vw),[=](sycl::id<3> t) {
++                size_t h=t[0], slot=t[1], w=t[2];
++                bool key=w<kw;
++                size_t width=key?kw:vw;
++                if(!key) w-=kw;
++                sycl::uint4 val(0u);
++                if(slot<(size_t)*d_cnt){
++                    auto ptr=(key?kp:vp)+h*(key?k2:v2)+(size_t)d_idx[slot]*(key?k1:v1);
++                    val=reinterpret_cast<const sycl::uint4*>(ptr)[w];
++                }
++                reinterpret_cast<sycl::uint4*>(key?d_K:d_V)[(h*n_kv_g+slot)*width+w]=val;
++            });
++        } else {
+         sparse_fa_gather_rows(stream, (const uint8_t *) K->data, d_K, d_idx, d_cnt,
+                               k_row, K->nb[1], K->nb[2], n_kv_g, n_head_k);
+ 
+         sparse_fa_gather_rows(stream, (const uint8_t *) V->data, d_V, d_idx, d_cnt,
+                               v_row, V->nb[1], V->nb[2], n_kv_g, n_head_k);
+ 
++        }
+     }
+     sparse_fa_gather_mask(stream, (const sycl::half *) mask->data, d_mask,
+                           d_idx, d_cnt, n_kv_g, n_rows_m,
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -5561,6 +5561,45 @@
+         return;
+     }
+ 
++    // xe-serve's 16-lane BF16 GEMV, 8 outputs per WG, 8 contiguous values per lane.
++    // Restrict to the two recurrent gate projections present in this GGUF.
++    if (dst->op==GGML_OP_MUL_MAT && src0->type==GGML_TYPE_BF16 && src1->type==GGML_TYPE_F32 &&
++        dst->type==GGML_TYPE_F32 && src0->ne[0]==3072 && (src0->ne[1]==24 || src0->ne[1]==72) &&
++        src1->ne[0]==3072 && src1->ne[1]<=4 && src1->ne[2]==1 && src1->ne[3]==1 &&
++        src0->ne[2]==1 && src0->ne[3]==1 && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) &&
++        ggml_is_contiguous(dst) && src0->buffer->buft==ggml_backend_sycl_buffer_type(ctx.device) &&
++        src1->buffer->buft==src0->buffer->buft && dst->buffer->buft==src0->buffer->buft &&
++        ggml_sycl_info().devices[ctx.device].hw_info.arch==gpu_arch::intel_gpu_acm_g10 &&
++        !(uintptr_t(src0->data)&15)) {
++        auto w=static_cast<const uint16_t *>(src0->data);
++        auto x=static_cast<const float *>(src1->data);
++        auto y=static_cast<float *>(dst->data);
++        const int rows=src0->ne[1], tokens=src1->ne[1];
++        static std::atomic<unsigned> trace{0};
++        if(trace.fetch_add(1,std::memory_order_relaxed)<3)
++            fprintf(stderr,"NEMO4_B_BF16 %s rows=%d tokens=%d\n",src0->name,rows,tokens);
++        ctx.stream()->parallel_for(sycl::nd_range<1>(sycl::range<1>(size_t(rows*tokens*16)),sycl::range<1>(128)),
++            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
++                auto sg=item.get_sub_group();
++                int out=item.get_group(0)*8+sg.get_group_id()[0];
++                int lane=sg.get_local_id()[0], row=out%rows, t=out/rows;
++                float acc=0.f;
++                for(int k=lane*8;k<3072;k+=128){
++                    auto v=reinterpret_cast<const sycl::ushort8*>(w+3072*row+k)[0];
++                    float f=0.f;
++                    #pragma unroll
++                    for(int a=0;a<8;++a){
++                        auto wt=sycl::bit_cast<float>(uint32_t(v[a])<<16);
++                        f+=wt*static_cast<float>(sycl::ext::oneapi::bfloat16(x[3072*t+k+a]));
++                    }
++                    acc+=f;
++                }
++                float sum=sycl::reduce_over_group(sg,acc,sycl::plus<float>());
++                if(sg.leader())y[out]=sum;
++            });
++        return;
++    }
++
+     // Experimental Alchemist-compatible DPAS path for single-token dense projections.
+     const bool test_xmx = std::getenv("NEMO_XMX_DECODE_DENSE") != nullptr;
+     if (test_xmx && dst->op == GGML_OP_MUL_MAT &&

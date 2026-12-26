@@ -1,0 +1,104 @@
+{
+  "short1": {
+    "input_tokens": 2048,
+    "output_tokens": 96,
+    "input_hash": "1e14c50472bb0ab78fe1d1e8ef4bd76493f3c2bbdbf633f9ae8ce7cf21efe0f0",
+    "sycl_hash": "19ffd2de02f06f069cd1d3a983d5615b9cca5efa381cbd6aa2a5d8409c62a78e",
+    "inferzero_hash": "19ffd2de02f06f069cd1d3a983d5615b9cca5efa381cbd6aa2a5d8409c62a78e",
+    "exact": true,
+    "equal_positions": 96,
+    "first_difference_1_based": null,
+    "drafts": 59,
+    "accepted": 51,
+    "prefill": {
+      "sycl_tps": 873.8238,
+      "inferzero_tps": 389.0217,
+      "change_pct": -55.48,
+      "sycl_ms": 2343.722,
+      "inferzero_ms": 5264.48744,
+      "inferzero_launches": [
+        1322,
+        1275
+      ]
+    },
+    "decode": {
+      "sycl_tps": 34.3101,
+      "inferzero_tps": 33.3755,
+      "change_pct": -2.72,
+      "sycl_ms": 2768.862,
+      "inferzero_ms": 2846.397577,
+      "inferzero_launches": [
+        45980,
+        45790
+      ]
+    }
+  },
+  "steady": {
+    "input_tokens": 2048,
+    "output_tokens": 96,
+    "input_hash": "1e14c50472bb0ab78fe1d1e8ef4bd76493f3c2bbdbf633f9ae8ce7cf21efe0f0",
+    "sycl_hash": "19ffd2de02f06f069cd1d3a983d5615b9cca5efa381cbd6aa2a5d8409c62a78e",
+    "inferzero_hash": "19ffd2de02f06f069cd1d3a983d5615b9cca5efa381cbd6aa2a5d8409c62a78e",
+    "exact": true,
+    "equal_positions": 96,
+    "first_difference_1_based": null,
+    "drafts": 59,
+    "accepted": 51,
+    "prefill": {
+      "sycl_tps": 876.611,
+      "inferzero_tps": 572.3831,
+      "change_pct": -34.71,
+      "sycl_ms": 2336.27,
+      "inferzero_ms": 3578.023076,
+      "inferzero_launches": [
+        1322,
+        1275
+      ]
+    },
+    "decode": {
+      "sycl_tps": 34.2945,
+      "inferzero_tps": 37.8269,
+      "change_pct": 10.3,
+      "sycl_ms": 2770.121,
+      "inferzero_ms": 2511.442468,
+      "inferzero_launches": [
+        45980,
+        45790
+      ]
+    }
+  },
+  "long": {
+    "input_tokens": 63488,
+    "output_tokens": 256,
+    "input_hash": "388f28cf12d9bcb37a756ee1fb8653fe639af8af6f3146d92ec4822a5bf4db01",
+    "sycl_hash": "1b735d5dbf5ca267e82cf98afe3eed317500905ee71836d8e7532ab846208b58",
+    "inferzero_hash": "1b735d5dbf5ca267e82cf98afe3eed317500905ee71836d8e7532ab846208b58",
+    "exact": true,
+    "equal_positions": 256,
+    "first_difference_1_based": null,
+    "drafts": 112,
+    "accepted": 112,
+    "prefill": {
+      "sycl_tps": 720.2422,
+      "inferzero_tps": 321.0474,
+      "change_pct": -55.43,
+      "sycl_ms": 88148.124,
+      "inferzero_ms": 197752.729257,
+      "inferzero_launches": [
+        40032,
+        38621
+      ]
+    },
+    "decode": {
+      "sycl_tps": 30.1248,
+      "inferzero_tps": 28.2869,
+      "change_pct": -6.1,
+      "sycl_ms": 8464.792,
+      "inferzero_ms": 9014.768375,
+      "inferzero_launches": [
+        123420,
+        122910
+      ]
+    }
+  }
+}

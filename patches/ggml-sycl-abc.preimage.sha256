@@ -1,0 +1,4 @@
+269f36c90953da366c6690e57a8080ee662c371ccfbf8eaad6d0f8afa32d3c98  ggml/src/ggml-sycl/fattn-sparse.cpp
+156e62078eb68ac38fe3395309b6dc5154fa2a458bcada0fb1586a1fbe24ef6d  ggml/src/ggml-sycl/fused-gemm-esimd.cpp
+037770855fa049067e96363ec09dbc9eb6d4510e02e6decea98411e03b9c578c  ggml/src/ggml-sycl/ggml-sycl.cpp
+e7989d900a01fd394f8ffa833f42a36f828ace7ebc081e2bf97245ec2177b063  ggml/src/ggml-sycl/mmvq.cpp

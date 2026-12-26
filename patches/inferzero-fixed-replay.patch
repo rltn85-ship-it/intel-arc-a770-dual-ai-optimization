@@ -1,0 +1,65 @@
+diff --git a/zero/runz.cpp b/zero/runz.cpp
+index 63063cb..39cf88f 100644
+--- a/zero/runz.cpp
++++ b/zero/runz.cpp
+@@ -508,6 +508,60 @@ static int run_pp(const std::string& model, const EngineOptions& eo, int gpus, c
+   auto ms_since = [](std::chrono::steady_clock::time_point t) {
+     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+   };
++  // Optional fixed-length, single-load replay. No prompt reuse or EOS early exit.
++  if (const char* path = std::getenv("IZ_LONG_CSV")) {
++    if (gpus != 2 || el.has_mtp || bench_pp || toks.size() != 2048 || !zrt::launch_stats) {
++      zlog::eprintf("replay needs 2048 short ids, two GPUs, no MTP and ARC_LAUNCH_STATS=1\n");
++      return 2;
++    }
++    for (int s = 0; s < 2; ++s)
++      if (pp.stage(s).max_chunk != 2048 || pp.stage(s).ctx != 65536) return 3;
++    std::ifstream f(path);
++    std::vector<int> longer;
++    int id;
++    while (f >> id) {
++      longer.push_back(id);
++      if (longer.size() > 63488) return 4;
++      if (f.peek() == ',') f.get();
++    }
++    if (!f.eof() || longer.size() != 63488) return 4;
++    auto valid = [&](int t) { return t >= 0 && t < el.hp.n_vocab; };
++    if (!std::all_of(longer.begin(), longer.end(), valid) || !std::all_of(toks.begin(), toks.end(), valid)) return 5;
++    for (int r = 0; r < 3; ++r) {
++      const auto& input = r == 2 ? longer : toks;
++      const int n = r == 2 ? 256 : 96;
++      el.reset();
++      std::vector<int> ids;
++      ids.reserve(n);
++      auto launches = [](int gpu) { return (unsigned long long)zrt::devs[gpu]->ln_n.load(); };
++      const auto b0 = launches(0), b1 = launches(1);
++      printf("BEGIN %d %zu\n", r, input.size());
++      fflush(stdout);
++      const auto t0 = std::chrono::steady_clock::now();
++      const auto& first = el.forward(input.data(), (int)input.size());
++      int token = (int)logit_scan::first_max(first.data(), first.size());
++      const double pre = ms_since(t0);
++      const auto p0 = launches(0), p1 = launches(1);
++      printf("PREFILL %d %.6f %llu %llu\n", r, pre, p0 - b0, p1 - b1);
++      fflush(stdout);
++      ids.push_back(token);
++      const auto t1 = std::chrono::steady_clock::now();
++      for (int i = 1; i < n; ++i) {
++        const auto& next = el.forward(&token, 1);
++        token = (int)logit_scan::first_max(next.data(), next.size());
++        ids.push_back(token);
++      }
++      const double gen = ms_since(t1);
++      const auto g0 = launches(0), g1 = launches(1);
++      printf("DECODE %d %.6f %llu %llu\n", r, gen, g0 - p0, g1 - p1);
++      printf("IDS %d", r);
++      for (int t : ids) printf(" %d", t);
++      printf("\n");
++      fflush(stdout);
++      if (p0 <= b0 || p1 <= b1 || g0 <= p0 || g1 <= p1) return 7;
++    }
++    return 0;
++  }
+   const std::vector<int> prompt = bench_pp > 0 ? bench_prompt(toks, bench_pp) : toks;
+   const bool made_up = bench_pp > 0 && toks.empty();
+   if (prompt.empty()) { zlog::eprintf("no tokens\n"); return 1; }
