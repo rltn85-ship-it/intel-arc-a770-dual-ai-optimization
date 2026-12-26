@@ -1,0 +1,43 @@
+diff --git a/zero/engine_streams.h b/zero/engine_streams.h
+index 38140b6..d4e4d35 100644
+--- a/zero/engine_streams.h
++++ b/zero/engine_streams.h
+@@ -80,18 +80,38 @@
+     while (gws[0] % lws[0]) lws[0] /= 2;  // (the group must divide the row: 128 at a width of 3,072)
+     run("stream_write", k, 2, gws, lws);
+   }
++
++  // Diagnostic only. Compare committed residuals by absolute position.
++  // Keep digests, not the floats, token text, or model state.
++  void iz32_row(const Layer& L,int t,int point,cl_mem src,int width) {
++    if(t>8 || pos<1 || pos>1024 || !getenv("IZ32_TRACE")) return;
++    std::vector<uint32_t> row(width);
++    for(int j=0;j<t;++j) {
++      CL_CHECK(clEnqueueReadBuffer(cl_.queue,src,CL_TRUE,(size_t)j*width*4,width*4,row.data(),0,nullptr,nullptr));
++      uint64_t h=1469598103934665603ULL;
++      for(uint32_t w:row) h=(h^w)*1099511628211ULL;
++      fprintf(stderr,"IZ32ROW %d %d %d %d %d %d %016llx\n",pos+j,L.il,point,t,j,(int)spec_,(unsigned long long)h);
++    }
++  }
+   void layer_streams(Layer& L, int T, int Mp) {
++    iz32_row(L,T,0,x_,hp.hce());
+     if (L.ffn == 2) stream_read(L.hcl_read[2], L.moe_norm, 0, T, Mp, -1, hcm_);  // (before the first part writes)
+     stream_read(L.hcl_read[0], L.attn_norm, 0, T, Mp, act32_for(false), hco_);
++    iz32_row(L,T,1,hco_,hp.n_embd);
+     if (hp.recurrent(L.il)) layer_gdn(L, T, Mp);
+     else layer_attn(L, T, Mp);
++    iz32_row(L,T,2,hco_,hp.n_embd);
+     stream_write(L.hcl_write[0], T);
+     if (dbg_rows) dbg_row(T - 1);
++    iz32_row(L,T,5,x_,hp.hce());
+     if (L.ffn) {
+       stream_read(L.hcl_read[1], L.post_norm, 0, T, Mp, 1, hco_);
++    iz32_row(L,T,3,hco_,hp.n_embd);
+       if (L.ffn == 2) layer_moe_latent(L, T, Mp);
+       else ffn_relu2(L.up, L.down, T, Mp, "gemm_up", "gemm_down");
++    iz32_row(L,T,4,hco_,hp.n_embd);
+       stream_write(L.hcl_write[1], T);
++      iz32_row(L,T,6,x_,hp.hce());
+     }
+     if (dbg_rows) dbg_row(T - 1);
+   }

@@ -1,0 +1,98 @@
+diff --git a/zero/gemm/strategies/expert.h b/zero/gemm/strategies/expert.h
+index 555c265..77849c7 100644
+--- a/zero/gemm/strategies/expert.h
++++ b/zero/gemm/strategies/expert.h
+@@ -735,7 +735,14 @@ bool mm_expert_small_gu(const Layer& L, const gemm::ExpertParams& x, int T, int
+ void mm_expert_small_dn(const Layer& L, const gemm::ExpertParams& x, int T, cl_mem tiles, cl_mem xtab) {
+   const int E = hp.exp_embd(), F = hp.n_ff_exp, Fp = hp.n_ff_exp_pad, NU = hp.n_expert_used, tm = x.tm;
+   const int grows = x.dn_rows;
++  static const bool word = getenv("IZ32_DN") && atoi(getenv("IZ32_DN")) == 1;
++  const bool iq = word && T == 1 && tm == 1 && (L.ex_type[2] == GGML_IQ1_M || L.ex_type[2] == GGML_IQ1_S);
++  if (iq) {
++    static std::once_flag once;
++    std::call_once(once, [] { zlog::eprintf("IZ32_DN packed IQ1\n"); });
++  }
+   cl_kernel k = kernel("decode", std::string(x.dn_grf256 ? kGrf256 : "") + "-DMOE_Q -DQT=" + std::to_string(L.ex_type[2]) +
++                                     (iq ? " -DIZ_IQ1_WORD" : "") +
+                                      " -DGROWS=" + std::to_string(grows) + " -DTM=" + std::to_string(tm) +
+                                      (x.dn_rl > 1 ? " -DDN_RL=" + std::to_string(x.dn_rl) : std::string()) + expert_xdefs(x) +
+                                      (Fp != F ? " -DFV=" + std::to_string(F) : std::string()) + expert_q2f_defs(x) +
+diff --git a/zero/gemm/strategies/gemv.h b/zero/gemm/strategies/gemv.h
+index 8bf7aed..24529b1 100644
+--- a/zero/gemm/strategies/gemv.h
++++ b/zero/gemm/strategies/gemv.h
+@@ -702,7 +702,15 @@ void mm_gemv(const char* name, const GpuWeight& w, const gemm::GemvParams& g, in
+   const bool vk = g.vk;
+   const int grows = g.srows, split = g.split;
+   if (!w.g1k[fz] || (g.gdn_conv && !w.g1kc) || (g.ink_conv && !w.g1ki) || (g.mroute && !w.g1kr)) {
+-    const std::string defs = gemv1_defs(w, g);
++    std::string defs = gemv1_defs(w, g);
++    static const int iq = getenv("IZ32_Q") ? atoi(getenv("IZ32_Q")) : 0;
++    if (iq && g.fused && vk && split == 1 && grows == 1 && w.K == 3072 &&
++        (std::string(name) == "gemm_q" || std::string(name) == "gemm_k" || std::string(name) == "gemm_v")) {
++      if (w.type == GGML_IQ1_M || w.type == GGML_IQ1_S) defs += " -DIZ_IQ1_WORD";
++      if (iq == 2) defs += " -DIZ_K3072";
++      static std::once_flag once;
++      std::call_once(once, [] { zlog::eprintf("IZ32_Q mode %d\n",iq); });
++    }
+     if (!w.g1k[fz]) w.g1k[fz] = kernel("decode", defs, vk ? "gemv_v" : "gemv");
+     // (the same kernel with the DeltaNet conv in its epilogue: gdn_epi_, decode.cl -DGDN_CONV)
+     if (g.gdn_conv && !w.g1kc) w.g1kc = kernel("decode", defs + " -DGDN_CONV", vk ? "gemv_v" : "gemv");
+diff --git a/zero/kernels/decode.cl b/zero/kernels/decode.cl
+index 44cde98..3611850 100644
+--- a/zero/kernels/decode.cl
++++ b/zero/kernels/decode.cl
+@@ -694,9 +694,15 @@ inline void decode32(const uchar* p, int ib, const uint* grid, const uint* aux,
+ #pragma unroll
+       for (int hw = 0; hw < 2; ++hw) {
+         const uint gw = hw ? g.s1 : g.s0;
++#ifdef IZ_IQ1_WORD
++        // IQ1 grid bytes are -1, 0 or 1. Bias each scaled byte so +/-1 cannot carry to its neighbour.
++        const uint biased = ((gw << 3) & 0xf8f8f8f8u) ^ 0x80808080u;
++        const uint o = (biased + (uint)(dl * 0x01010101)) ^ 0x80808080u;
++#else
+         uint o = 0;
+ #pragma unroll
+         for (int b = 0; b < 4; ++b) o |= (uint)(uchar)(char)(8 * (char)((gw >> (8 * b)) & 0xFF) + dl) << (8 * b);
++#endif
+         w[2 * l + hw] = o;
+       }
+     }
+@@ -719,9 +725,15 @@ inline void decode32(const uchar* p, int ib, const uint* grid, const uint* aux,
+ #pragma unroll
+       for (int hw = 0; hw < 2; ++hw) {
+         const uint gw = hw ? g.s1 : g.s0;
++#ifdef IZ_IQ1_WORD
++        // IQ1 grid bytes are -1, 0 or 1. Bias each scaled byte so +/-1 cannot carry to its neighbour.
++        const uint biased = ((gw << 3) & 0xf8f8f8f8u) ^ 0x80808080u;
++        const uint o = (biased + (uint)(dl[l] * 0x01010101)) ^ 0x80808080u;
++#else
+         uint o = 0;
+ #pragma unroll
+         for (int b = 0; b < 4; ++b) o |= (uint)(uchar)(char)(8 * (char)((gw >> (8 * b)) & 0xFF) + dl[l]) << (8 * b);
++#endif
+         w[2 * l + hw] = o;
+       }
+     }
+@@ -2688,7 +2700,11 @@ __kernel void gemv_v(__global const uchar* raw, int N, int K, __global const uin
+   const int sk0 = 0, sks = 2;
+ #endif
+   GU2_SWITCH(r0)
++#ifdef IZ_K3072
++  const int nsb = 12, ib = lane % 8, hs = lane / 8;
++#else
+   const int nsb = K / 256, ib = lane % 8, hs = lane / 8;
++#endif
+   float acc[GROWS];
+ #pragma unroll
+   for (int r = 0; r < GROWS; ++r) acc[r] = 0.0f;
+@@ -2710,6 +2726,9 @@ __kernel void gemv_v(__global const uchar* raw, int N, int K, __global const uin
+     }
+     if (++dl_r == GROWS) { dl_r = 0; dl_sp += sks; }
+   }
++#endif
++#ifdef IZ_K3072
++#pragma unroll 2
+ #endif
+   for (int sp = sk0; sp < nsb; sp += sks) {
+     const int b = sp * 8 + lane;

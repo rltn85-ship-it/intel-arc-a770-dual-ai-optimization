@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: bash tools/inferzero_arc.sh /path/to/inferzero /path/to/model.gguf [r3|r4]
+# Usage: bash tools/inferzero_arc.sh /path/to/inferzero /path/to/model.gguf [r3|r4|r5]
 # Run on two idle GPUs. Does not manage system services.
 set -euo pipefail
 if [[ $# -lt 2 || $# -gt 3 ]]; then echo "expected source directory, model path and optional preset" >&2; exit 2; fi
@@ -9,6 +9,7 @@ cd -- "$1"
 test -x bin/serverz
 unset ARC_LOGITS_FULL ARC_W8_RESIDENT ARC_COPY_NGRAM ARC_COPY_MIN ARC_QSA_RT ARC_QSA_SLM ARC_TP_SIM IZ_LONG_CSV ARC_LAUNCH_STATS ARC_COPY_DRAFT ARC_PP_PIPE_FAULT_TEST
 unset ARC_MOE_ONE ARC_MOE_RG_XMX ARC_MOE_TM ARC_MOE_GEMM_MIN ARC_BATCH ARC_WIDE_ROWS ARC_ATTN_PLAN ARC_QSA_SCAN ARC_GEMM_PLAN
+unset IZ32_PAIR IZ32_Q IZ32_DN IZ32_TRACE ARC_GDN_SPEC_FUSE
 unset ARC_MTP_AUTO ARC_XHOST ARC_MOE_GR_GU ARC_MOE_GR_DN ARC_GEMV_ROWS ARC_GV_SGNPOP
 export ARC_PP_PIPE=1 ARC_NEMO_PP_TIER=1 ARC_XBUF=1
 export IZ_NEMO_IQ_GEMM=1 ARC_MOE_Q2_GEMM=1 ARC_MOE_Q2_DOWN=2
@@ -18,7 +19,12 @@ export ARC_COPY_DRAFT=1 IZ_NEMO_COPY=3 IZ_NEMO_TRIM=1 IZ_NEMO_VROW=1
 case "${3:-r4}" in
   r3) ;;
   r4) export ARC_XHOST=1 ARC_MOE_GR_GU=4 ARC_MOE_GR_DN=2 ARC_GEMV_ROWS=1 ARC_GV_SGNPOP=1 ;;
-  *) echo "expected r3 or r4" >&2; exit 2 ;;
+  r5)
+    grep -q 'IZ32_PAIR' zero/engine_streams.h || { echo "Missing pair-r5.patch" >&2; exit 2; }
+    export ARC_XHOST=1 ARC_MOE_GR_GU=4 ARC_MOE_GR_DN=2 ARC_GEMV_ROWS=1 ARC_GV_SGNPOP=1
+    export IZ32_PAIR=1 IZ_NEMO_COPY=2 ARC_GDN_SPEC_FUSE=0
+    ;;
+  *) echo "expected r3, r4 or r5" >&2; exit 2 ;;
 esac
 exec bin/serverz -m "$model" --alias local-mistral5-nano --host 127.0.0.1 --port 18172 \
   --gpus 2 --split layer --tensor-split 1,1 --ctx 65536 --chunk 2048 --mode precise \
