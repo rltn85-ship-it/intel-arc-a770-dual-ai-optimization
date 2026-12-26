@@ -22,6 +22,7 @@ The [dual-A770 source-queue P2P report](docs/2026-12-26-nemochonk-p2p.md) covers
 ## December 27 update
 
 - [NemoChonk on two A770s, SYCL vs InferZero](docs/2026-12-27-inferzero.md) · [timings and output hashes](benchmarks/2026-12-27-inferzero.json) · [fixed-length replay tool](tools/nemochonk_replay.py)
+- [InferZero rounds 1–4, patches and chat results](docs/2026-12-27-inferzero-tuning.md) · [metrics](benchmarks/2026-12-27-inferzero-tuning.json)
 - [Incremental SYCL kernel changes and A/B results](docs/2026-12-27-sycl-abc.md)
 
 These runs used a P620 with a 65,536-token context and 2,048-token prefill chunks. The older Strata results above use a different platform and model.
