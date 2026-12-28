@@ -2,6 +2,12 @@
 
 Experimental Strata and Hermes inference optimization on two Intel Arc A770 16 GB GPUs.
 
+## December 29 update
+
+[DeepSeek V4.1 Flash 1214 on two A770s](docs/2026-12-29-deepseek-dspark.md) · [paired measurements](benchmarks/2026-12-29-deepseek-dspark.csv) · [request settings](configs/2026-12-29-deepseek-dspark.py)
+
+With the same expert placement, DSpark raised aggregate decode from 19.43 to 23.96 tokens/s on three inventory prompts (2,244–8,511 uncached tokens). The test used tensor parallelism in both runs.
+
 ## Results (2026-11-30)
 | Benchmark | Baseline | Tuned |
 |---|---:|---:|

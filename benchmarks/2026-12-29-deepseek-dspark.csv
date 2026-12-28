@@ -1,0 +1,7 @@
+uncached_input_tokens,generated_tokens,baseline_pp_tps,dspark_config_pp_tps,baseline_decode_tps,dspark_config_decode_tps,baseline_ttft_s,dspark_config_ttft_s,draft_accepted,draft_proposed,answer_equal,finish
+48,54,60.92,57.76,19.19,19.59,,,0,0,true,stop
+44,72,64.61,68.53,19.98,20.12,,,0,0,true,length
+53,72,79.79,77.79,20.13,20.37,,,0,0,true,length
+2244,73,280.06,291.03,19.41,23.98,8.01,7.71,52,58,true,stop
+4331,73,316.53,319.59,19.56,23.87,13.69,13.55,52,61,true,stop
+8511,73,320.04,326.60,19.31,24.05,26.60,26.06,52,59,true,stop
