@@ -32,6 +32,6 @@ git -C "$IZ" apply "$REPRO/patches/inferzero-arc/m66-tp-hybrid.patch"
 bash "$REPRO/tools/inferzero_arc_tp_hybrid.sh" "$IZ" "$MODEL" hybrid
 ```
 
-Set `IZ` to the InferZero checkout, `REPRO` to this repository and `MODEL` to the matching local NemoChonk Nano IQ2_XXS GGUF. The launcher provides `hybrid`, `precise`, `fast` and `fast-select` profiles. Start one profile at a time after freeing both GPUs. The launcher binds to loopback on port 18179 by default. Match the 150 W limits separately if comparing throughput. Model weights, binaries and deployment credentials are not part of the package.
+Set `IZ` to the InferZero checkout, `REPRO` to this repository and `MODEL` to the local `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf`. The launcher provides `hybrid`, `precise`, `fast` and `fast-select` profiles. Start one profile at a time after freeing both GPUs. The launcher binds to loopback on port 18179 by default. Match the 150 W limits separately if comparing throughput. Model weights, binaries and deployment credentials are not part of the package.
 
 [Measurements](../benchmarks/2026-12-30-inferzero-tp-hybrid.csv) · [Patch](../patches/inferzero-arc/m66-tp-hybrid.patch) · [Launcher](../tools/inferzero_arc_tp_hybrid.sh) · [Upstream license](../patches/inferzero-arc/LICENSE) · [Notice](../patches/inferzero-arc/NOTICE)
