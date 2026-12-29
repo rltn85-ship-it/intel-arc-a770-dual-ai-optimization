@@ -1,0 +1,11 @@
+profile,workload,requests,prefill_tok_s,decode_tok_s,aggregate_decode_tok_s,first_visible_s,end_to_end_s,copy_accepted,copy_offered
+precise,short,3,811.965,49.293,49.152,3.033,3.335,0,0
+precise,cold,1,664.403,40.618,40.618,98.01,100.154,5,11
+precise,cached,3,78.88,44.577,44.416,2.46,4.416,15,33
+precise,general,8,223.643,57.514,55.081,1.965,4.651,360,505
+precise,extended,16,259.351,58.952,59.162,1.74,1.954,527,672
+hybrid,short,3,1145.142,52.955,51.828,2.264,2.545,0,0
+hybrid,cold,1,915.757,46.632,46.632,71.642,73.396,25,38
+hybrid,cached,3,105.499,50.692,50.564,2.294,3.911,75,114
+hybrid,general,8,352.696,63.35,61.573,1.688,4.085,410,556
+hybrid,extended,16,410.53,61.752,64.645,1.479,1.802,483,648
