@@ -1,0 +1,258 @@
+--- a/zero/engine_qwen.h
++++ b/zero/engine_qwen.h
+@@ -441,19 +441,24 @@
+         // (up to 8 rows: the seen tiles' list too, for the decode split, where its words a thread fit, QSA_LW)
+         qsa_listed_ = T <= 8 && qsa_tl_ && attn_plan().qsl && (qmw + 255) / 256 <= 8 && QR <= 16 && 16 % QR == 0;
+         // (the scores in local memory, sized for the last row's blocks: QSA_SLMN, qsa_slm_words)
+-        const int slmn = qsa_slm_words((p0 + rr + R) / QR);
+-        const std::string sdefs = defs + (qsa_listed_ ? " -DQSA_LIST" : "") +
+-                                  (single && qsa_listed_ && (iz_q & 2) && !slmn ? " -DIZ_MASK_WORDS" : "") +
+-                                  (qsa_scan() ? " -DQSA_SCAN" : "") +
+-                                  (slmn ? " -DQSA_SLMN=" + std::to_string(slmn) : std::string());
+-        cl_kernel k = kernel("ops", sdefs, "qsa_select");
+-        set_args(k, 0, qsa_sc_, lds, rr, p0, nt, qsa_mask_, qmw);
+-        if (qsa_listed_) {
+-          int tls = qsa_tls(ctx);
+-          set_args(k, 7, qsa_tl_, tls);
++        const bool fast40 = qsa_listed_ && rr == 0 && R == T && qmw == 2048 &&
++                            qsa_tls(ctx) == 4098 && select40_route(T, p0, QR, lds, nt) &&
++                            select40(T, p0, lds);
++        if (!fast40) {
++          const int slmn = qsa_slm_words((p0 + rr + R) / QR);
++          const std::string sdefs = defs + (qsa_listed_ ? " -DQSA_LIST" : "") +
++                                    (single && qsa_listed_ && (iz_q & 2) && !slmn ? " -DIZ_MASK_WORDS" : "") +
++                                    (qsa_scan() ? " -DQSA_SCAN" : "") +
++                                    (slmn ? " -DQSA_SLMN=" + std::to_string(slmn) : std::string());
++          cl_kernel k = kernel("ops", sdefs, "qsa_select");
++          set_args(k, 0, qsa_sc_, lds, rr, p0, nt, qsa_mask_, qmw);
++          if (qsa_listed_) {
++            int tls = qsa_tls(ctx);
++            set_args(k, 7, qsa_tl_, tls);
++          }
++          size_t gws[2] = {256, (size_t)R}, lws[2] = {256, 1};
++          run("qsa_select", k, 2, gws, lws);
+         }
+-        size_t gws[2] = {256, (size_t)R}, lws[2] = {256, 1};
+-        run("qsa_select", k, 2, gws, lws);
+       }
+       static const int dbg_qsa = getenv("ARC_DBG_QSA") ? atoi(getenv("ARC_DBG_QSA")) : -1;
+       if (L.il == dbg_qsa && T > 1 && r0 + R == T) {  // (debug: scores and mask of the last row)
+--- a/zero/engine_setup.h
++++ b/zero/engine_setup.h
+@@ -533,6 +533,10 @@
+   }
+   // The source and the build options (opts) of a kernel: its file, read when first used, and what goes in front of it
+   std::string kernel_source(const std::string& which, const std::string& defs, const char* name, std::string& opts) {
++    if (which == "select40") {
++      opts = "-cl-std=CL3.0 -cl-mad-enable " + defs;
++      return read_file(opt.kernel_dir + "/select40.cl");
++    }
+     if (which == "sparse38") {
+       opts = "-cl-std=CL3.0 -cl-mad-enable " + defs;
+       return read_file(opt.kernel_dir + "/attn_sparse38.cl");
+--- /dev/null
++++ b/zero/kernels/select40.cl
+@@ -0,0 +1,160 @@
++// Exact QSA selection on the two A770s, 1..8 decode / verification rows.
++// Keep the first 8 x 65536 scores intact. The remaining space is part of
++// qsa_sc_'s existing 256 x 65536 allocation. Each row owns 3 x 65536 words.
++// The first 8192 hold the 32 segment histograms. Control words follow.
++// The last two blocks hold the full ordered keys and original positions.
++#define WG40 __attribute__((reqd_work_group_size(256,1,1)))
++#define ROW40 (sc + (8 + 3 * row) * 65536)
++inline uint ordered40(uint x) {
++  return !(x & 0x7fffffffu) ? 0x80000000u : (x >> 31 ? ~x : x | 0x80000000u);
++}
++// Monotone partition of the sortable keys. The two tails saturate.
++// Every key in the boundary bucket is compared again at full precision.
++inline uint bin40(uint x) {
++  uint m = (x >> 31 ? x : ~x) & 0x7fffffffu;
++  uint v = clamp(m >> 20, 952u, 1079u) - 952u;
++  return x >> 31 ? 128u + v : 127u - v;
++}
++WG40 __kernel void qsa40_bins(__global uint *sc, int stride, int start) {
++  int row = get_group_id(1), seg = get_group_id(0), lane = get_local_id(0);
++  int n = start + row + 1;
++  __local uint hist[4 * 256];
++  for (int h = lane; h < 1024; h += 256) hist[h] = 0;
++  barrier(CLK_LOCAL_MEM_FENCE);
++  __global uint *buf = ROW40;
++  for (int b = seg * 2048 + lane; b < min(n, (seg + 1) * 2048); b += 256) {
++    uint d = bin40(ordered40(sc[row * stride + b]));
++    atomic_inc(hist + 256 * (lane >> 6) + d);
++  }
++  barrier(CLK_LOCAL_MEM_FENCE);
++  buf[256 * seg + lane] = hist[lane] + hist[lane + 256] + hist[lane + 512] + hist[lane + 768];
++}
++// Each segment computes the same coarse rank from the segment counts.
++// The input and output offsets preserve key order, including exact ties.
++WG40 __kernel void qsa40_gather(__global uint *sc, int stride, int start, __global uint *mask) {
++  int row = get_group_id(1), seg = get_group_id(0), lane = get_local_id(0);
++  __global uint *buf = ROW40;
++  int n = start + row + 1;
++  uint count = 0, prior = 0, bucket = 255 - lane;
++  for (int s = 0; s < (stride + 2047) / 2048; ++s) {
++    uint part = buf[256 * s + bucket];
++    count += part;
++    if (s < seg) prior += part;
++  }
++  uint inc = work_group_scan_inclusive_add(count);
++  uint exc = inc - count;
++  __local uint selected[2];
++  if (exc < 2048u && inc >= 2048u) {
++    selected[0] = bucket;
++    selected[1] = prior;
++    if (seg == 0) {
++      buf[8192] = count;
++      buf[8193] = 2048u - exc;
++    }
++  }
++  barrier(CLK_LOCAL_MEM_FENCE);
++  uint chosen = selected[0];
++  int b = seg * 2048 + 8 * lane;
++  uint8 raw = (uint8)(0);
++  if (b + 8 <= n) raw = vload8(0, sc + row * stride + b);
++  else for (int j = 0; j < n - b; ++j) raw[j] = sc[row * stride + b + j];
++  uint high = 0, hits = 0;
++#pragma unroll
++  for (int j = 0; j < 8; ++j) {
++    raw[j] = ordered40(raw[j]);
++    uint d = bin40(raw[j]);
++    high |= (uint)(b + j < n && d > chosen) << j;
++    hits |= (uint)(b + j < n && d == chosen) << j;
++  }
++  // Little-endian Xe. Each lane writes its own eight mask bits, including padding.
++  ((__global uchar*)mask)[row * 8192 + b / 8] = (uchar)high;
++  uint at = selected[1] + work_group_scan_exclusive_add(popcount(hits));
++  while (hits) {
++    uint j = ctz(hits);
++    buf[65536 + at] = raw[j];
++    buf[131072 + at] = (uint)b + j;
++    ++at;
++    hits &= hits - 1;
++  }
++}
++// One group per row refines only the boundary bucket. Large or degenerate
++// buckets keep the same ordering. No assumptions about the score range.
++WG40 __kernel void qsa40_finish(__global uint *sc, int start, __global uint *mask, __global int *tiles) {
++  int row = get_group_id(1), lane = get_local_id(0);
++  __global uint *buf = ROW40;
++  __global uint *keys = buf + 65536;
++  __global uint *indices = buf + 131072;
++  int n = start + row + 1, words = (n + 31) / 32;
++  int m = (int)buf[8192];
++  uint k = buf[8193];
++  __local uint small[4096], bits[2048], hist[1024], sel[2];
++  for (int i = lane; i < words; i += 256) bits[i] = mask[row * 2048 + i];
++  uint seed = keys[0], different = 0;
++  for (int i = lane; i < m; i += 256) {
++    uint u = keys[i];
++    if (m <= 4096) small[i] = u;
++    different |= u ^ seed;
++  }
++  uint variation = work_group_reduce_max(different);
++  barrier(CLK_LOCAL_MEM_FENCE);
++  // All unchanged high bytes can be skipped. A full tie takes the first k positions.
++  int shift = variation ? ((31 - (int)clz(variation)) & 24) : -8;
++  uint pmask = shift == 24 ? 0u : 0xffffffffu << (shift + 8);
++  uint prefix = seed & pmask;
++  for (; shift >= 0; shift -= 8) {
++    for (int i = lane; i < 1024; i += 256) hist[i] = 0;
++    barrier(CLK_LOCAL_MEM_FENCE);
++    for (int i = lane; i < m; i += 256) {
++      uint u = m <= 4096 ? small[i] : keys[i];
++      if ((u & pmask) == prefix) atomic_inc(hist + (lane >> 6) * 256 + ((u >> shift) & 255u));
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++    uint j = 255 - lane;
++    uint total = hist[j] + hist[j + 256] + hist[j + 512] + hist[j + 768];
++    uint a = work_group_scan_inclusive_add(total);
++    if (a >= k && a - total < k) {
++      sel[0] = prefix | (j << shift);
++      sel[1] = k - (a - total);
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++    prefix = sel[0];
++    k = sel[1];
++    pmask |= 255u << shift;
++    barrier(CLK_LOCAL_MEM_FENCE);
++  }
++  int per = (m + 255) / 256, lo = lane * per, hi = min(lo + per, m);
++  uint equal = 0;
++  for (int i = lo; i < hi; ++i) equal += (m <= 4096 ? small[i] : keys[i]) == prefix;
++  uint ties = work_group_scan_exclusive_add(equal);
++  for (int i = lo; i < hi; ++i) {
++    uint u = m <= 4096 ? small[i] : keys[i];
++    bool take = u > prefix || (u == prefix && ties < k);
++    ties += u == prefix;
++    if (take) {
++      uint p = indices[i];
++      atomic_or(bits + (p >> 5), 1u << (p & 31));
++    }
++  }
++  barrier(CLK_LOCAL_MEM_FENCE);
++  int cnt = 0;
++  uint seen = 0;
++  int w0 = lane * 8;
++#pragma unroll
++  for (int j = 0; j < 8; ++j) {
++    int w = w0 + j;
++    if (w < words) {
++      uint v = bits[w];
++      mask[row * 2048 + w] = v;
++      seen |= (uint)((v & 65535u) != 0) << (2 * j);
++      seen |= (uint)((v >> 16) != 0) << (2 * j + 1);
++    }
++  }
++  cnt = popcount(seen);
++  int off = work_group_scan_exclusive_add(cnt);
++  __global int *out = tiles + row * 4098;
++  if (lane == 255) out[0] = off + cnt;
++  while (seen) {
++    out[1 + off++] = 2 * w0 + (int)ctz(seen);
++    seen &= seen - 1;
++  }
++}
+--- a/zero/xe2/engine_xe2.h
++++ b/zero/xe2/engine_xe2.h
+@@ -1234,6 +1234,40 @@
+     return bad.empty();
+   }
+ 
++
++  // Only the measured A770 layout. Scores occupy rows 0..7 of qsa_sc_,
++  // leaving 248 full rows available. The kernels reuse just 24 of them.
++  bool select40_route(int rows, int pos, int qr, int stride, int count) const {
++    static const bool enabled = [] {
++      const char* opt40 = std::getenv("IZ40_SELECT");
++      return opt40 && std::string(opt40) == "1";
++    }();
++    return enabled && rows >= 1 && rows <= 8 && pos >= 8192 && pos <= 65536 - rows &&
++           stride == pos + rows && count == 2048 && qr == 1 && ctx == 65536 && hp.qsa_ln &&
++           !hp.qsa_own && hp.qsa_dim == 128 && hp.qsa_heads == 4 && hp.hc_lin &&
++           hp.n_layer == 40 && hp.n_embd == 3072 && hp.n_head == 16 && hp.n_head_kv == 1 &&
++           hp.head_dim == 256 && opt.pp_size == 2 && opt.slots == 1 && !opt.attn_int8 &&
++           gemm_kind() == gemm::Kind::XeHPG && zrt::pci_device_id() == 0x56a0 && !zrt::integrated();
++  }
++  bool select40(int rows, int pos, int stride) {
++    // Build all three before the first dispatch so an unsupported build uses the full reference path.
++    const auto bins = kernel_soft("select40", "", "qsa40_bins");
++    const auto gather = kernel_soft("select40", "", "qsa40_gather");
++    const auto finish = kernel_soft("select40", "", "qsa40_finish");
++    if (!bins || !gather || !finish) return false;
++    static std::once_flag noted;
++    std::call_once(noted, [] { zlog::eprintf("IZ40_SELECT ordered QSA 2048, rows 1..8, scratch reused\n"); });
++    size_t g[2] = {256u * size_t((stride + 2047) / 2048), size_t(rows)}, l[2] = {256, 1};
++    set_args(bins, 0, qsa_sc_, stride, pos);
++    set_args(gather, 0, qsa_sc_, stride, pos, qsa_mask_);
++    set_args(finish, 0, qsa_sc_, pos, qsa_mask_, qsa_tl_);
++    run("qsa40_bins", bins, 2, g, l);
++    run("qsa40_gather", gather, 2, g, l);
++    g[0] = 256;
++    run("qsa40_finish", finish, 2, g, l);
++    return true;
++  }
++
+   // Local opt-in, measured on the dual A770. Leave small inputs and verification on the usual path.
+   bool sparse38_route(int rows, int start, int qr, bool sparse) const {
+     static const bool enabled = [] {

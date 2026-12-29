@@ -4,6 +4,10 @@ Experimental Strata and Hermes inference optimization on two Intel Arc A770 16 G
 
 ## December 29 update
 
+[InferZero M37–M40 for NemoChonk Nano on two A770s](docs/2026-12-29-inferzero-m40.md) · [timings](benchmarks/2026-12-29-inferzero-m40.csv) · [GPU kernel breakdown](benchmarks/2026-12-29-inferzero-m40-phases.csv)
+
+On a 63,508-token code task, prefill rose from 682.48 to 1,017.65 tok/s and decode from 34.99 to 40.60 tok/s. Short chat stayed near 53 tok/s. The report separates the sparse attention and key selection changes and includes the patch order and launch presets.
+
 [DeepSeek V4.1 Flash 1214 on two A770s](docs/2026-12-29-deepseek-dspark.md) · [paired measurements](benchmarks/2026-12-29-deepseek-dspark.csv) · [request settings](configs/2026-12-29-deepseek-dspark.py)
 
 With the same expert placement, DSpark raised aggregate decode from 19.43 to 23.96 tokens/s on three inventory prompts (2,244–8,511 uncached tokens). The test used tensor parallelism in both runs.

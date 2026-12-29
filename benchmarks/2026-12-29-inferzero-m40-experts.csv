@@ -1,0 +1,38 @@
+phase,layer_stage,kernel,trace_label,aggregate_ms
+PP,first20,moe_down,IQ1_M down,3008.040152
+PP,first20,moe_down,IQ1_S down,767.61308
+PP,first20,moe_down,IQ2_XS down,2208.158992
+PP,first20,moe_down,IQ2_XXS down,2219.04436
+PP,first20,moe_gateup,IQ1_M gate + up,3.791216
+PP,first20,moe_gateup,IQ1_M up,2257.985288
+PP,first20,moe_gateup,IQ2_S up,2157.350832
+PP,first20,moe_gateup,IQ2_XS gate + up,0.94796
+PP,first20,moe_gateup,IQ2_XS up,5170.275864
+PP,first20,moe_gateup,IQ2_XXS gate + up,1.070784
+PP,first20,moe_gateup,IQ2_XXS up,419.536416
+PP,last20,moe_down,IQ1_M down,1530.255064
+PP,last20,moe_down,IQ1_S down,1560.72124
+PP,last20,moe_down,IQ2_XS down,1513.715008
+PP,last20,moe_down,IQ2_XXS down,3053.865984
+PP,last20,moe_gateup,IQ2_S up,3144.874512
+PP,last20,moe_gateup,IQ2_XS gate + up,1.680744
+PP,last20,moe_gateup,IQ2_XS up,4910.511944
+PP,last20,moe_gateup,IQ2_XXS gate + up,1.510808
+PP,last20,moe_gateup,IQ2_XXS up,1522.768
+PP,last20,moe_gateup,IQ3_XXS up,483.367352
+TG,first20,moe_down,IQ1_M down,56.072744
+TG,first20,moe_down,IQ1_S down,16.95928
+TG,first20,moe_down,IQ2_XS down,32.096064
+TG,first20,moe_down,IQ2_XXS down,58.72256
+TG,first20,moe_gateup,IQ1_M gate + up,44.275712
+TG,first20,moe_gateup,IQ2_S gate + up,42.224416
+TG,first20,moe_gateup,IQ2_XS gate + up,78.737984
+TG,first20,moe_gateup,IQ2_XXS gate + up,12.50704
+TG,last20,moe_down,IQ1_M down,29.603912
+TG,last20,moe_down,IQ1_S down,32.863272
+TG,last20,moe_down,IQ2_XS down,22.981504
+TG,last20,moe_down,IQ2_XXS down,79.097616
+TG,last20,moe_gateup,IQ2_S gate + up,68.01912
+TG,last20,moe_gateup,IQ2_XS gate + up,71.368648
+TG,last20,moe_gateup,IQ2_XXS gate + up,35.763208
+TG,last20,moe_gateup,IQ3_XXS gate + up,15.62392

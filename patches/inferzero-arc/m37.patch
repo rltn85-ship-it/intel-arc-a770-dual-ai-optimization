@@ -1,0 +1,218 @@
+--- a/tools/server_chat.h
++++ b/tools/server_chat.h
+@@ -382,6 +382,20 @@
+                   if (t < pc.to && grid.at(t) && (t - done) % mc == 0) pc.inside.push_back((int)t);
+                   s = t;
+                 }
++                // The template ends its instruction just before generation.
++                // A change near that end can resume here without reading the
++                // last whole chunk. The normal planner enforces the host cap.
++                static const int tail37=getenv("IZ37_PIPE_TAIL") ?
++                  std::clamp(atoi(getenv("IZ37_PIPE_TAIL")),0,512):0;
++                if (tail37>=32 && mc==2048 && chonk_ && !rings_ && spans.empty() &&
++                    eng_.opt.pp_size==2 && eng_.ctx==65536 && eng_.opt.slots==1 &&
++                    pc.to==upto && pc.to>=done+8192 && pc.to+64>=P.size()) {
++                  const size_t n=pc.to-done, beg=((n-1)/mc)*mc;
++                  size_t local=(n-size_t(tail37)) & ~size_t(15);
++                  if(local<beg+128)local=beg;
++                  if(local>0 && (pc.inside.empty() || int(done+local)>pc.inside.back()))
++                    pc.inside.push_back(int(done+local));
++                }
+               }
+             } else {
+               pc.to = slots_.size() > 1 ? std::min(upto, done + jit_slot_piece())
+@@ -751,7 +765,7 @@
+     // anything else reads the full row from the GPU (full_logits). Not with logprobs, nor with --slots (a batched
+     // step's rows are read whole); ARC_LOGITS_FULL=1: never. The drafts' acceptance compares tokens only (a draft is
+     // kept when it is the token drawn), so verify rows are compacted too.
+-    const bool compact = eng_.compact_ok() && !want_lp && slots_.size() <= 1;
++    const bool compact = (eng_.compact_ok() || eng_.nemo37_compact()) && !want_lp && slots_.size() <= 1;
+     std::vector<Engine::CompactRow> crows;  // (the last step's rows, compacted)
+     int crow = -1;                          // (the row of crows that is this token's; -1: `logits` holds it)
+     Sampler::SparseRow sp_row;
+@@ -1111,6 +1125,9 @@
+         st.pp_any = think_pp != 0.0f || sp.presence_penalty != 0.0f;
+         st.need = sp.temperature <= 0.0f ? 2 : sp.top_k > 0 ? (uint32_t)sp.top_k + 1 : sp.top_k == 0 ? 257 : 0;
+         st.dmax = st.need ? 64.0f : 40.0f * sp.temperature;
++        // Greedy needs the best untouched score plus touched scores. Avoid
++        // the histogram scan. sample_sparse still proves it or pulls the row.
++        if (sp.temperature<=0.0f && eng_.nemo37_compact()==2) { st.need=0; st.dmax=1.0f; }
+       }
+       crows.clear();
+       crow = -1;
+@@ -1140,7 +1157,7 @@
+       std::string why;
+       for (const auto& [w, n] : full_why) why += (why.empty() ? " (" : ", ") + w + ": " + std::to_string(n);
+       if (!why.empty()) why += ")";
+-      if (zrt::launch_stats)
++      if (zrt::launch_stats || (eng_.nemo37_compact() && getenv("IZ37_TIMING")))
+         LOG_INF("[%s] logits: sparse %ld / full %ld%s\n", id.c_str(), n_sparse, n_fullrow, why.c_str());
+       else
+         LOG_DBG("[%s] logits: sparse %ld / full %ld%s\n", id.c_str(), n_sparse, n_fullrow, why.c_str());
+--- a/zero/engine_compact.h
++++ b/zero/engine_compact.h
+@@ -14,6 +14,17 @@
+     std::vector<std::pair<int, float>> extra;  // (token, raw logit) of the tokens asked for, as asked (ascending)
+   };
+   bool defer_logits = false;  // (the caller's, around one forward / verify)
++  // In a two-stage *layer* split the vocabulary head belongs entirely
++  // to the final rank. Tensor parallel, multi-slot, and MTP stay excluded.
++  int nemo37_compact() const {
++    static const int on=getenv("IZ37_COMPACT")?std::clamp(atoi(getenv("IZ37_COMPACT")),0,2):0;
++    static const bool off=getenv("ARC_LOGITS_FULL") && atoi(getenv("ARC_LOGITS_FULL"))!=0;
++    if (!on || off || opt.dry || has_mtp || opt.slots!=1 || tp_front_!=nullptr ||
++        pp_front_==nullptr || !pp_last() || pp_first() || opt.pp_size!=2 ||
++        !hp.hc_lin || hp.n_layer!=40 || hp.n_embd!=3072 || ctx!=65536 || max_chunk!=2048 ||
++        n_logits()!=hp.n_vocab || logits_==nullptr) return 0;
++    return on;
++  }
+   bool compact_ok() const {
+     static const bool off = getenv("ARC_LOGITS_FULL") && atoi(getenv("ARC_LOGITS_FULL")) != 0;
+     return !off && !opt.dry && tp_front_ == nullptr && pp_front_ == nullptr && pp_first() && pp_last() &&
+--- a/zero/engine_drafters.h
++++ b/zero/engine_drafters.h
+@@ -1371,11 +1371,13 @@
+     if (getenv("IZ_NEMO_COPY") && copy_on() && !has_mtp && pp_last() &&
+         hp.hc_lin && hp.n_layer==40 && hp.n_embd==3072 && opt.pp_size==2 &&
+         ctx==65536 && max_chunk==2048) {
+-      iz_cp.mode=std::clamp(atoi(getenv("IZ_NEMO_COPY")),0,3);
++      iz_cp.mode=std::clamp(atoi(getenv("IZ_NEMO_COPY")),0,7);
+       iz_cp.trim=getenv("IZ_NEMO_TRIM") && atoi(getenv("IZ_NEMO_TRIM"))==1;
+     }
+   }
+   void iz_copy_summary() const {
++    if (opt.slots==1 && iz_cp.mode>=5 && getenv("IZ37_TIMING"))
++      zlog::eprintf("IZ37_COST class=%d widened=%d credit=%d\n",iz_cp.mode,iz_cp.wide37,iz_cp.credit37);
+     if (opt.slots==1 && iz_cp.mode)
+       zlog::eprintf("IZCOPY mode=%d trim=%d cap=%d attempts=%d rounds=%d offered=%d accepted=%d weak=%d clipped=%d pauses=%d skipped=%d\n",
+                     iz_cp.mode,iz_cp.trim,opt.mtp_drafts,iz_cp.calls,iz_cp.rounds,iz_cp.proposed,
+--- a/zero/mgpu/engine_pp.h
++++ b/zero/mgpu/engine_pp.h
+@@ -765,7 +765,19 @@
+       e.profile = last.profile;
+     }
+     auto want_ckpt = [&](int p) { return std::binary_search(ck_want.begin(), ck_want.end(), p); };
+-    const int nch = (n + step - 1) / step;
++    // One optional, aligned cut *within the last chunk* of this
++    // pipeline. Both workers receive the same offsets, token counts and
++    // completion marks. Preserve the per-stage rollback on cancellation.
++    const int nc37=(n+step-1)/step;
++    int cut37=n;
++    if (!ck_want.empty() && n>=8192 && step==2048 && piped_tier_ok(last) &&
++        getenv("IZ37_PIPE_TAIL") && last.opt.slots==1) {
++      const int q=ck_want.back()-pos0;
++      if (q>=(nc37-1)*step+128 && q<=n-32 && q%16==0)cut37=q;
++    }
++    const int nch=nc37+(cut37<n);
++    const auto off37=[&](int k){return k<nc37?k*step:k==nc37?cut37:n;};
++    if (cut37<n) LOG_INF("IZ37_PIPE split=%d suffix=%d total=%d\n",pos0+cut37,n-cut37,n);
+     if (piped_tier_ok(last))
+       LOG_INF("NEMO_PP_TIER active chunks=%d step=%d tokens=%d\n", nch, step, n);
+     const auto fail_out = [&](bool s0_ran) {
+@@ -799,13 +811,13 @@
+         fail_out(c > 0);
+         std::rethrow_exception(err0);
+       }
+-      const int cc = c * step, Tc = std::min(step, n - cc);
++      const int cc=off37(c), Tc=off37(c+1)-cc;
+       if (getenv("IZ_LONG_CSV") && piped_tier_ok(last) && ((c & 7) == 0 || c+1 == nch))
+         LOG_INF("TIER_PROGRESS stage0=%d/%d\n", c+1, nch);
+       const bool has_next = c + 1 < nch;
+       const bool stop_after_c = has_next && last_cancel && last_cancel();
+       if (has_next && !stop_after_c) {
+-        const int c1 = (c + 1) * step, T1 = std::min(step, n - c1);
++        const int c1=off37(c+1), T1=off37(c+2)-c1;
+         pipe_start({tokens + c1, (c + 1) & 1, c + 1, T1, (n - c1 - T1) + outer_more, want_ckpt(pos0 + c1 + T1)});
+         inflight = true;
+       }
+--- a/zero/nemo_copy_plan.h
++++ b/zero/nemo_copy_plan.h
+@@ -9,9 +9,41 @@
+   int mode=0, trim=0, pending=0, pause=0, refused=0, offered=0, hits=0, window=0;
+   int calls=0, weak=0, pauses=0, skipped=0, rounds=0, proposed=0, accepted=0, clipped=0;
+   int prompt=-1;
++  // Modes 4+ use a local reverse chain. Never store prompt text or borrow
++  // an input buffer. Every position is rechecked against the current history.
++  std::vector<int> first37,prev37;
++  static unsigned bucket37(int a,int b,int c) {
++    unsigned x=unsigned(a)*0x9e3779b1u ^ unsigned(b)*0x85ebca6bu ^ unsigned(c)*0xc2b2ae35u;
++    return (x^(x>>16)) & 16383u;
++  }
++  int index37(const std::vector<int>& h,int tok) {
++    int n=int(h.size());
++    if (first37.empty() || int(prev37.size())>=n) {
++      first37.assign(16384,-1); prev37.assign(2,-1);
++    }
++    for (int j=int(prev37.size());j<n;++j) {
++      unsigned b=bucket37(h[j-2],h[j-1],h[j]);
++      prev37.push_back(first37[b]); first37[b]=j;
++    }
++    return first37[bucket37(h[n-2],h[n-1],tok)];
++  }
++  int seen_length37=-1;
++  // Savings in 1/100 of a plain step. Fixed ratios, based on the Arc pair's
++  // observed verify+settle cost; no wall clock or cross-request decisions.
++  int credit37=0, wide37=0;
++  int trials37[3]{},hits37[3]{},cost37[3]{},tier37=0;
+   void settle(int taken) {
+     if (!pending) return;
+     taken=std::clamp(taken,0,pending);
++    if (mode==7) {
++      ++trials37[tier37]; hits37[tier37]+=taken; cost37[tier37]+=pending;
++      if (trials37[tier37]>=12) {
++        trials37[tier37]/=2; hits37[tier37]/=2; cost37[tier37]/=2;
++      }
++    } else if (mode>=5) {
++      constexpr int cost37[]={100,151,177,205,248,276,300,320};
++      credit37=std::clamp(credit37+100*(1+taken)-cost37[std::min(7,pending)],-1200,1200);
++    }
+     ++rounds;
+     accepted+=taken; proposed+=pending;
+     offered+=pending; hits+=taken; pending=0;
+@@ -29,6 +61,11 @@
+   }
+   std::vector<int> next(const std::vector<int>& h, int tok, int limit) {
+     const int n=(int)h.size();
++    if (mode>=4) {
++      // Even while paused do not overlook a rewind of accepted history.
++      if (n<=seen_length37) {first37.clear(); prev37.clear();}
++      seen_length37=n;
++    }
+     if (prompt<0) prompt=n;
+     ++calls;
+     // Small prompts rarely amortize the cost of multi-row verification.
+@@ -40,7 +77,8 @@
+     // support for the proposed continuation, without touching future tokens.
+     int best=0, at=-1, recent[4], nr=0;
+     const int top=std::min(16,n);
+-    for (int j=(mode==3?std::min(n,prompt):n)-1;j>=3;--j) {
++    const int start37=mode>=4?index37(h,tok):(mode==3?std::min(n,prompt):n)-1;
++    for (int j=start37;j>=3;j=mode>=4?prev37[j]:j-1) {
+       if (h[j]!=tok || h[j-1]!=h[n-1] || h[j-2]!=h[n-2] || h[j-3]!=h[n-3]) continue;
+       int k=4;
+       while (k<top && k<=j && h[j-k]==h[n-k]) ++k;
+@@ -63,10 +101,23 @@
+     }
+     // Avoid guessing a new continuation after a weak prefix. A long exact
+     // span can also signal quotation from a unique passage.
+-    if (mode>=2 && !count && best<(mode==3?12:10)) { ++weak; return {}; }
++    const bool profitable=mode>=5 && mode<=6 && rounds>=3 && accepted>=16 && !refused &&
++        4*accepted>=3*proposed && credit37>=200;
++    const int threshold=mode==3?12:mode==7?5:profitable?(mode==5?7:5):10;
++    if (mode>=2 && !count && best<threshold) { ++weak; return {}; }
++    if (mode==7) {
++      tier37=best>=10?2:count?1:0;
++      if (tier37<2 && trials37[tier37]>=4 &&
++          hits37[tier37]*3<cost37[tier37] && calls%16!=0) { ++weak; return {}; }
++    }
+     int d=cap;
+     if (trim && agree>=2 && agree<d) d=agree;
+     if (trim && !agree && best<8) d=std::min(d,2);
++    if (mode==7 && tier37==1 && best<6 && count==1)d=std::min(d,3);
++    if ((profitable || mode==7) && !count && best<10) {
++      ++wide37;
++      d=std::min(d,best>=7?4:2);
++    }
+     if (d<cap) ++clipped;
+     pending=d;
+     std::vector<int> v;

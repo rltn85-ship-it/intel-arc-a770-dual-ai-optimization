@@ -1,0 +1,175 @@
+--- a/zero/engine_qwen.h
++++ b/zero/engine_qwen.h
+@@ -764,6 +764,18 @@
+         return false;
+       }
+     }
++    if (sparse38_route(T, pos0, L.qr, sparse) && qsa_mask_words(ctx) == 2048) {
++      int cap = ctx, nh = hp.n_head, nkv = hp.n_head_kv, pp = pos0, tt = T;
++      int qmw = qsa_mask_words(ctx), qr = L.qr;
++      cl_kernel k = kernel("sparse38", "-cl-intel-256-GRF-per-thread", "attn_sparse38");
++      set_args(k, 0, qrope_, L.kc, L.vc, cap, nh, nkv, pp, tt, o_, qsa_mask_, qmw, qr);
++      size_t grid38[3] = {16, 4, (size_t)tt}, group38[3] = {16, 1, 1};
++      static const bool trace = std::getenv("IZ38_TRACE") != nullptr;
++      if (trace) zlog::eprintf("ROUTE38 %d %d %d\n", L.il, pp, tt);
++      launch_flops(attn_f_bytes(nkv, hp.head_dim, pos0 + T, T, nh), attn_ops(nh, hp.head_dim, pos0, T, hp.qsa_topk));
++      run("attention", k, 3, grid38, group38);
++      return false;
++    }
+     const bool split = T <= 8 && pos0 + T > 128;
+     // (the plan's qsl: the split over the row's seen tiles where qsa_select listed them (sparse rows), toward dec_sg
+     //  sub-groups, at most fa_part_'s 512 splits a row over the 8 rows' room (8 x 64); else the earlier split, equal
+--- a/zero/engine_setup.h
++++ b/zero/engine_setup.h
+@@ -533,6 +533,10 @@
+   }
+   // The source and the build options (opts) of a kernel: its file, read when first used, and what goes in front of it
+   std::string kernel_source(const std::string& which, const std::string& defs, const char* name, std::string& opts) {
++    if (which == "sparse38") {
++      opts = "-cl-std=CL3.0 -cl-mad-enable " + defs;
++      return read_file(opt.kernel_dir + "/attn_sparse38.cl");
++    }
+     if (which == "asr" && asr_src_.empty()) {  // (the Qwen3-ASR encoder's kernels, zero/kernels/asr.cl: read when first used)
+       asr_src_ = read_file(opt.kernel_dir + "/asr.cl");
+       if (asr_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/asr.cl");
+--- /dev/null
++++ b/zero/kernels/attn_sparse38.cl
+@@ -0,0 +1,74 @@
++// Precise NemoChonk sparse prefill on Arc A770. One key per mask bit,
++// 16 query heads for one KV head, 256 dimensions, four query heads per subgroup.
++// Retain the original lane, tile order, FP32 MACs, online normalization and reductions.
++#pragma OPENCL EXTENSION cl_khr_fp16 : enable
++#pragma OPENCL EXTENSION cl_intel_subgroups : enable
++#pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
++__attribute__((intel_reqd_sub_group_size(16)))
++__kernel void attn_sparse38(__global const float* q, __global const half* kc, __global const half* vc,
++                            int ctx, int nh, int nkv, int pos0, int rows, __global float* out,
++                            __global const uint* qmask, int qmw, int qr) {
++  const int lane = get_sub_group_local_id();
++  const int hg = get_global_id(1), m = get_global_id(2);
++  if (m >= rows) return;
++  const int pos = pos0 + m;
++  __global const float* qp = q + ((size_t)m * nh + hg * 4) * 256;
++  float16 o[4];
++  float mx[4], lp[4];
++#pragma unroll
++  for (int r = 0; r < 4; ++r) { o[r] = 0.0f; mx[r] = -INFINITY; lp[r] = 0.0f; }
++
++  for (int b = 0; b <= pos / 16; ++b) {
++    const int t0 = 16 * b;
++    const uint wm = qmask[(size_t)m * qmw + (b >> 1)];
++    const uint live = (wm >> (16 * (b & 1))) & ((1u << min(16, pos - t0 + 1)) - 1u);
++    if (live == 0u) continue;
++    const bool selected = (live & (1u << lane)) != 0;
++    float s[4];
++#pragma unroll
++    for (int r = 0; r < 4; ++r) s[r] = 0.0f;
++    __global const half* krow = kc + (size_t)(t0 + lane) * 256;
++    // Only the lane's K data is conditional. Every lane must participate in the Q block reads.
++#pragma unroll 1
++    for (int c = 0; c < 16; ++c) {
++      const float16 kv = selected ? vload_half16(0, krow + 16 * c) : (float16)0.f;
++#pragma unroll
++      for (int r = 0; r < 4; ++r) {
++        const float qc = as_float(intel_sub_group_block_read((__global const uint*)(qp + r * 256 + 16 * c)));
++        float a = s[r];
++#pragma unroll
++        for (int j = 0; j < 16; ++j) a = fma(intel_sub_group_shuffle(qc, j), kv[j], a);
++        s[r] = a;
++      }
++    }
++#pragma unroll
++    for (int r = 0; r < 4; ++r) {
++      const float sv = selected ? s[r] : -INFINITY;
++      const float mn = fmax(mx[r], sub_group_reduce_max(sv));
++      const float corr = isfinite(mn) ? exp(mx[r] - mn) : 1.0f;
++      const float p = selected ? exp(sv - mn) : 0.0f;
++      lp[r] = lp[r] * corr + p;
++      o[r] *= corr;
++      mx[r] = mn;
++      s[r] = p;
++    }
++    // Consume set bits in ascending key order. Each read is uniform across the subgroup.
++#pragma unroll 1
++    for (uint remaining = live; remaining; remaining &= remaining - 1u) {
++      const int j = (int)ctz(remaining);
++      __global const ushort* vr = (__global const ushort*)(vc + (size_t)(t0 + j) * 256);
++      const float16 vv = (float16)(convert_float8(as_half8(intel_sub_group_block_read_us8(vr))),
++                                   convert_float8(as_half8(intel_sub_group_block_read_us8(vr + 128))));
++#pragma unroll
++      for (int r = 0; r < 4; ++r) o[r] = fma((float16)sub_group_broadcast(s[r], j), vv, o[r]);
++    }
++  }
++#pragma unroll
++  for (int r = 0; r < 4; ++r) {
++    const float L = sub_group_reduce_add(lp[r]);
++    const float16 ov = L > 0.0f ? o[r] / L : (float16)(0.0f);
++    __global uint* dst = (__global uint*)(out + ((size_t)m * nh + hg * 4 + r) * 256);
++    intel_sub_group_block_write8(dst, as_uint8(ov.lo));
++    intel_sub_group_block_write8(dst + 128, as_uint8(ov.hi));
++  }
++}
+--- a/zero/mgpu/engine_pp.h
++++ b/zero/mgpu/engine_pp.h
+@@ -777,6 +777,17 @@
+     }
+     const int nch=nc37+(cut37<n);
+     const auto off37=[&](int k){return k<nc37?k*step:k==nc37?cut37:n;};
++    // Give both GPUs a shorter sustained burst before decode. Dispatch the same jobs and preserve
++    // the order, offsets, checkpoint set, cancellation points and the existing double buffer.
++    const int stagger38 = [&] {
++      const char *on = std::getenv("IZ38_KV"), *tail = std::getenv("IZ38_END");
++      if (!on || on[0] != '1' || on[1] || !tail || !tail[0] || tail[1] ||
++          tail[0] < '1' || tail[0] > '9' || n < 32768 || S != 2 || step != 2048 ||
++          last.ctx != 65536 || last.opt.slots != 1 || !piped_tier_ok(last)) return 0;
++      return tail[0]-'0';
++    }();
++    if (stagger38 && std::getenv("IZ38_TRACE"))
++      LOG_INF("IZ38 staggered last %d full-size chunks out of %d inputs=%d\n", stagger38, nc37, n);
+     if (cut37<n) LOG_INF("IZ37_PIPE split=%d suffix=%d total=%d\n",pos0+cut37,n-cut37,n);
+     if (piped_tier_ok(last))
+       LOG_INF("NEMO_PP_TIER active chunks=%d step=%d tokens=%d\n", nch, step, n);
+@@ -816,11 +827,14 @@
+         LOG_INF("TIER_PROGRESS stage0=%d/%d\n", c+1, nch);
+       const bool has_next = c + 1 < nch;
+       const bool stop_after_c = has_next && last_cancel && last_cancel();
+-      if (has_next && !stop_after_c) {
++      const bool next_job38 = has_next && !stop_after_c;
++      const bool tail38 = stagger38 && off37(c+1) >= (n / step - stagger38) * step;
++      auto submit38 = [&] {
+         const int c1=off37(c+1), T1=off37(c+2)-c1;
+         pipe_start({tokens + c1, (c + 1) & 1, c + 1, T1, (n - c1 - T1) + outer_more, want_ckpt(pos0 + c1 + T1)});
+         inflight = true;
+-      }
++      };
++      if (next_job38 && !tail38) submit38();
+       zrt::cur = zrt::devs[gpu_of(S - 1, S)];
+       try {
+         if (c == 0 && pp_pipe_fault_once("1"))
+@@ -835,6 +849,7 @@
+           last.ckpt_take_local();
+         }
+         if (last.progress) last.progress(cc + Tc, n);
++        if (next_job38 && tail38) submit38();
+       } catch (...) {
+         if (inflight) {
+           (void)pipe_wait();
+--- a/zero/xe2/engine_xe2.h
++++ b/zero/xe2/engine_xe2.h
+@@ -1233,3 +1233,16 @@
+     else if (getenv("ARC_X16_TRY")) zlog::eprintf("inferzero: f16 XMX check: largest error %.2e of the result\n", worst);
+     return bad.empty();
+   }
++
++  // Local opt-in, measured on the dual A770. Leave small inputs and verification on the usual path.
++  bool sparse38_route(int rows, int start, int qr, bool sparse) const {
++    static const bool enabled = [] {
++      const char* v = std::getenv("IZ38_KV");
++      return v && std::string(v) == "1";
++    }();
++    return enabled && sparse && rows >= 16 && rows <= 2048 && start >= 2048 && start <= 65536 - rows &&
++           qr == 1 && ctx == 65536 && hp.qsa_topk == 2048 && hp.hc_lin && hp.n_layer == 40 &&
++           hp.n_embd == 3072 && hp.n_head == 16 && hp.n_head_kv == 1 && hp.head_dim == 256 &&
++           opt.pp_size == 2 && opt.slots == 1 && gemm_kind() == gemm::Kind::XeHPG &&
++           zrt::pci_device_id() == 0x56a0 && !zrt::integrated() && !std::getenv("ARC_ATTN_FA_DEFS");
++  }
