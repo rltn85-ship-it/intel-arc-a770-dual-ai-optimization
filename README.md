@@ -2,6 +2,12 @@
 
 Experimental Strata and Hermes inference optimization on two Intel Arc A770 16 GB GPUs.
 
+## December 30 update
+
+[InferZero tensor parallelism with fast compute and FP16 KV](docs/2026-12-30-inferzero-tp-hybrid.md) · [paired timings](benchmarks/2026-12-30-inferzero-tp-hybrid.csv) · [cumulative patch](patches/inferzero-arc/m66-tp-hybrid.patch) · [launch profiles](tools/inferzero_arc_tp_hybrid.sh)
+
+With the same IQ2_XXS model on two A770 cards, the hybrid profile raised decode from 40.62 to 46.63 tok/s on a 63,508-token request. The first visible answer arrived at 71.64 s instead of 98.01 s. The report includes a structured-answer regression and the build steps.
+
 ## December 29 update
 
 [InferZero M37–M40 for NemoChonk Nano on two A770s](docs/2026-12-29-inferzero-m40.md) · [timings](benchmarks/2026-12-29-inferzero-m40.csv) · [GPU kernel breakdown](benchmarks/2026-12-29-inferzero-m40-phases.csv)
@@ -44,4 +50,4 @@ These runs used a P620 with a 65,536-token context and 2,048-token prefill chunk
 - [Experimental configuration](configs/experimental.md)
 
 ## Open issues
-Batch GEMM Level Zero invalid argument; pipeline synchronization overrun; MTP output corruption and numeric output budget; Vulkan device initialization failure. Layer splitting is not tensor parallelism. No validated tensor-parallel speedup is claimed. This initial report does not include the full source patch or exact upstream revision.
+Batch GEMM Level Zero invalid argument; pipeline synchronization overrun; MTP output corruption and numeric output budget; Vulkan device initialization failure. The initial results above describe a layer-split setup. The December 30 update documents a separate tensor-parallel build and measurements.
