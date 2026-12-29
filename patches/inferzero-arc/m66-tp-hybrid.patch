@@ -1,0 +1,1773 @@
+diff --git a/src/arc_switches.h b/src/arc_switches.h
+--- a/src/arc_switches.h
++++ b/src/arc_switches.h
+@@ -355,6 +355,7 @@
+     "ARC_MTP_VOCAB",
+     "ARC_MTP_VOCAB_TIER",
+     "ARC_MT_STACK",
++    "ARC_NEMO_PP_TIER",
+     "ARC_NO_BATCH",
+     "ARC_NO_GU_FLT",
+     "ARC_NO_KCACHE",
+diff --git a/zero/engine.h b/zero/engine.h
+--- a/zero/engine.h
++++ b/zero/engine.h
+@@ -7,6 +7,7 @@
+ // processing each matrix is multiplied in the int8 "W8" form: decoded once at load when it fits the memory
+ // budget, otherwise decoded just in time before each GEMM (zero/kernels/decode.cl). Q8_0 uses its own repacked form.
+ #pragma once
++#include "nemo_copy_plan.h"
+ #include "clrt.h"
+ #include "xcache.h"
+ #include "npu/npu_rt.h"  // (the NPU experiment, ARC_NPU=1: zero/npu/engine_npu.h)
+@@ -822,9 +823,10 @@
+     npu_teardown();  // (ARC_NPU=1 only)
+     for (auto& [m, p] : orig_ptrs_) m->ptr = p;  // (slots: each buffer object frees its own memory)
+     for (auto& kv : kcache_) clReleaseKernel(kv.second);
+-    for (cl_kernel k : {k_tp_add_, k_tp_pack_, k_tp_moe_mask_, k_tp_moe_scatter_, k_tp_moe_tiles1_, k_tp_moe_combine_,
++    for (cl_kernel k : {k_tp_emit53_, k_tp_set53_, k_tp_add_, k_tp_pack_, k_tp_moe_mask_, k_tp_moe_scatter_, k_tp_moe_tiles1_, k_tp_moe_combine_,
+                         k_tp_moe_combine_vec_, k_tp_half_, k_tp_rs_sum_, k_tp_rs_add_, k_tp_rs_add_r_})
+       if (k) clReleaseKernel(k);
++    k_tp_set53_=k_tp_emit53_=nullptr;
+     k_tp_add_ = k_tp_pack_ = k_tp_moe_mask_ = k_tp_moe_scatter_ = k_tp_moe_tiles1_ = k_tp_moe_combine_ = nullptr;
+     k_tp_moe_combine_vec_ = k_tp_half_ = k_tp_rs_sum_ = k_tp_rs_add_ = k_tp_rs_add_r_ = nullptr;
+     for (cl_program p : progs_) clReleaseProgram(p);
+diff --git a/zero/engine_compact.h b/zero/engine_compact.h
+--- a/zero/engine_compact.h
++++ b/zero/engine_compact.h
+@@ -14,6 +14,17 @@
+     std::vector<std::pair<int, float>> extra;  // (token, raw logit) of the tokens asked for, as asked (ascending)
+   };
+   bool defer_logits = false;  // (the caller's, around one forward / verify)
++  // In a two-stage *layer* split the vocabulary head belongs entirely
++  // to the final rank. Tensor parallel, multi-slot, and MTP stay excluded.
++  int nemo37_compact() const {
++    static const int on=getenv("IZ37_COMPACT")?std::clamp(atoi(getenv("IZ37_COMPACT")),0,2):0;
++    static const bool off=getenv("ARC_LOGITS_FULL") && atoi(getenv("ARC_LOGITS_FULL"))!=0;
++    if (!on || off || opt.dry || has_mtp || opt.slots!=1 || tp_front_!=nullptr ||
++        pp_front_==nullptr || !pp_last() || pp_first() || opt.pp_size!=2 ||
++        !hp.hc_lin || hp.n_layer!=40 || hp.n_embd!=3072 || ctx!=65536 || max_chunk!=2048 ||
++        n_logits()!=hp.n_vocab || logits_==nullptr) return 0;
++    return on;
++  }
+   bool compact_ok() const {
+     static const bool off = getenv("ARC_LOGITS_FULL") && atoi(getenv("ARC_LOGITS_FULL")) != 0;
+     return !off && !opt.dry && tp_front_ == nullptr && pp_front_ == nullptr && pp_first() && pp_last() &&
+diff --git a/zero/engine_drafters.h b/zero/engine_drafters.h
+--- a/zero/engine_drafters.h
++++ b/zero/engine_drafters.h
+@@ -1364,6 +1364,58 @@
+     static const bool e = getenv("ARC_COPY_DRAFT") && atoi(getenv("ARC_COPY_DRAFT")) != 0;
+     return opt.copy_draft || e;
+   }
++  // The current trial is restricted to the same full-attention, two-shard
++  // A770 layout. Neither the split vocabulary nor sample verification changes.
++  bool iz52_model() const {
++    return opt.tp_size==2 && opt.pp_size==1 && opt.slots==1 && tp_on() &&
++           hp.hc_lin && hp.n_layer==40 && hp.n_embd==3072 && hp.n_head==16 &&
++           hp.n_head_kv==1 && ctx==65536 && max_chunk==2048 && !opt.dry;
++  }
++  bool iz52(int bit) const {
++    static const int mask=[] {
++      auto s=std::getenv("IZ52_MASK");
++      return s ? std::clamp(std::atoi(s),0,63) : 0;
++    }();
++    return (mask & bit) && iz52_model();
++  }
++  int iz52_plan() const {
++    static const int plan=[] {
++      auto s=std::getenv("IZ52_PLAN");
++      return s ? std::clamp(std::atoi(s),0,2) : 0;
++    }();
++    return plan && iz52_model() && !has_mtp && !mtp_split_on_ && !dsp_ && !dfl_ &&
++           copy_on() && std::getenv("IZ_NEMO_COPY") ? plan : 0;
++  }
++  NemoCopyPlan iz_cp;
++  void iz_copy_begin(int full_prompt=0, bool plain=false) {
++    if (opt.slots!=1) return;
++    const int tpplan=iz52_plan();
++    // Mirrored variant for comparison. In proposal-only mode shard 1 never
++    // needs a candidate history. The full verify and settle still run on both.
++    TpMirror begin52(tpplan==1 && tp_front_!=nullptr, this,
++       [&](Engine& e) {e.iz_copy_begin(full_prompt,plain);}, TpMirror::kNone,0);
++    iz_cp=NemoCopyPlan{};
++    iz_cp.select51(full_prompt,plain);
++    if (getenv("IZ_NEMO_COPY") && copy_on() && !has_mtp && pp_last() &&
++        hp.hc_lin && hp.n_layer==40 && hp.n_embd==3072 && (opt.pp_size==2 || tpplan!=0) &&
++        ctx==65536 && max_chunk==2048) {
++      iz_cp.mode=std::clamp(atoi(getenv("IZ_NEMO_COPY")),0,7);
++      iz_cp.trim=getenv("IZ_NEMO_TRIM") && atoi(getenv("IZ_NEMO_TRIM"))==1;
++    }
++  }
++  void iz_copy_summary() const {
++    if (opt.tp_size==2 && getenv("IZ51_TRACE"))
++      zlog::eprintf("IZ52 active=%d plan=%d rank=%d copy=%d heads=%d\n",
++                    int(iz52_model()),iz52_plan(),opt.tp_rank,iz_cp.mode,hp.n_head);
++    if (opt.slots==1 && iz_cp.mode==7 && getenv("IZ51_TRACE"))
++      zlog::eprintf("IZ51 policy=%d\n",iz_cp.policy47());
++    if (opt.slots==1 && iz_cp.mode>=5 && getenv("IZ37_TIMING"))
++      zlog::eprintf("IZ37_COST class=%d widened=%d credit=%d\n",iz_cp.mode,iz_cp.wide37,iz_cp.credit37);
++    if (opt.slots==1 && iz_cp.mode)
++      zlog::eprintf("IZCOPY mode=%d trim=%d cap=%d attempts=%d rounds=%d offered=%d accepted=%d weak=%d clipped=%d pauses=%d skipped=%d\n",
++                    iz_cp.mode,iz_cp.trim,opt.mtp_drafts,iz_cp.calls,iz_cp.rounds,iz_cp.proposed,
++                    iz_cp.accepted,iz_cp.weak,iz_cp.clipped,iz_cp.pauses,iz_cp.skipped);
++  }
+   static std::vector<int> copy_lookup(const std::vector<int>& h, int tok, int max_drafts) {
+     // (the 4B, 256 tokens, MTP 42.0 tok/s on a code edit, 29.4 on a summary: longest first from 8 down to 4 58.5 /
+     //  30.2, from 4 to 2 56.8 / 28.7 (the summary's 2-token matches 27 % right); 3 to 2 51.6 / 28.1)
+@@ -1401,14 +1453,14 @@
+     // (copy drafting on a tensor split mirrors on every shard (PR #140); a layer split does not (#161): its last
+     //  stage drafts alone, the earlier ones hold no MTP block or drafter buffer to run; they see the drafts in
+     //  verify(), which does mirror)
+-    TpMirror tp_mirror_(tp_front_ != nullptr, this, [&](Engine& tp_e_) { tp_e_.mtp_draft(tok, max_drafts, hist); },
++    TpMirror tp_mirror_(tp_front_ != nullptr && iz52_plan()!=2, this, [&](Engine& tp_e_) { tp_e_.mtp_draft(tok, max_drafts, hist); },
+                         TpMirror::kNone, 0);
+     const PartScope part(*this, kDraft);
+     copy_used_ = false;
+     if (dsp_) return dsp_draft(tok, max_drafts);  // (Inkling 2's DSpark drafter, zero/engine_dspark.h)
+     if (hist && copy_on()) {
+       const int md = std::clamp(max_drafts, 1, std::min(this->max_drafts(), std::max(1, ctx - pos - 1)));
+-      std::vector<int> cd = copy_lookup(*hist, tok, md);
++      std::vector<int> cd = iz_cp.mode ? iz_cp.next(*hist, tok, md) : copy_lookup(*hist, tok, md);
+       if (!cd.empty()) {
+         dfl_used_ = false;
+         copy_used_ = true;
+@@ -1543,6 +1595,7 @@
+     vrows_ = false;
+     const int nd = (int)last_drafts_.size();
+     accepted = std::clamp(accepted, 0, nd);
++    if (iz_cp.mode && iz_cp.pending) iz_cp.settle(accepted);
+     for (auto& L : layers_) {
+         if (!hp.recurrent(L.il)) continue;
+         if (hp.mamba2) {
+diff --git a/zero/engine_load.h b/zero/engine_load.h
+--- a/zero/engine_load.h
++++ b/zero/engine_load.h
+@@ -675,7 +675,19 @@
+       const struct { GpuWeight& w; const char* name; int N; } in[] = {
+           {L.wq, "attn_q.weight", cq}, {L.wk, "attn_k.weight", R * cq}, {L.wv, "attn_v.weight", R * hp.ssm_d_inner},
+           {L.z, "attn_gate.weight", hp.ssm_d_inner}};
++      const auto qt=T(p+"attn_q.weight").type, kt=T(p+"attn_k.weight").type, vt=T(p+"attn_v.weight").type;
++      static const bool stack52=std::getenv("IZ52_QKV") && std::atoi(std::getenv("IZ52_QKV"))==1;
++      const bool whole52=stack52 && iz52_model() && tpk_.first==0 && tpk_.second==tpg_.nk &&
++          hp.ssm_nk==tpg_.nk && hp.ssm_nv==tpg_.nv && hp.ssm_nk==24 && tp_att_whole_;
++      const int pack=R==3 && (!tp_on() || whole52) ? (qt==kt && kt==vt ? 3 : qt==kt ? 2 : kt==vt ? 1 : 0) : 0;
++      if (pack) {
++        if (pack==3) L.wq=load_w_stack({p+"attn_q.weight",p+"attn_k.weight",p+"attn_v.weight"});
++        if (pack==2) L.wq=load_w_stack({p+"attn_q.weight",p+"attn_k.weight"});
++        if (pack==1) L.wk=load_w_stack({p+"attn_k.weight",p+"attn_v.weight"});
++        if (!opt.dry) zlog::eprintf("M61_STACK %d\n",pack);
++      }
+       for (const auto& i : in) {
++        if (pack && ((&i==in && pack!=1) || &i==in+1 || (&i==in+2 && pack!=2))) continue;
+         i.w = load_w(p + i.name);
+         expect(i.w, i.N, E, p + i.name);
+       }
+diff --git a/zero/engine_qwen.h b/zero/engine_qwen.h
+--- a/zero/engine_qwen.h
++++ b/zero/engine_qwen.h
+@@ -97,8 +97,8 @@
+       const int cq = nk * hp.ssm_d_state, ck = cq * hp.gdn_steps;
+       H8Share sh(this);
+       linear("gemm_q", L.wq, Mp, bigc, C, 0, false, a_in);
+-      linear("gemm_k", L.wk, Mp, bigc, C, cq, false, a_in);
+-      linear("gemm_v", L.wv, Mp, bigc, C, cq + ck, false, a_in);
++      if (L.wk.N) linear("gemm_k", L.wk, Mp, bigc, C, cq, false, a_in);
++      if (L.wv.N) linear("gemm_v", L.wv, Mp, bigc, C, cq + ck, false, a_in);
+       linear("gemm_z", L.z, Mp, zc, Di, 0, false, a_in);
+       gdn_ab_input(L, Mp, a_in, gbc);
+     } else if (cur_T_ == 1 && L.qz.raw) {
+@@ -417,12 +417,22 @@
+       static const int qrt_env = getenv("ARC_QSA_RT") ? std::max(1, atoi(getenv("ARC_QSA_RT"))) : 8;
+       // (its local q block, qrt x heads x 128 floats, within 32 KB: Xe-LPG has 64 KB of local memory in all)
+       const int qrt = std::min(qrt_env, std::max(1, 32768 / (H * hp.qsa_dim * 4)));
++      // A decode row has no other queries to reuse the keys. Specialize the
++      // existing kernel to one row, keeping the dot and head reductions intact.
++      static const int iz_q = getenv("IZ_NEMO_QUERY") ? atoi(getenv("IZ_NEMO_QUERY")) : 0;
++      const bool single = hp.hc_lin && hp.n_layer == 40 && hp.n_embd == 3072 &&
++                          T == 1 && R == 1 && H == 4 && QR == 1 && ctx == 65536 && (opt.pp_size == 2 || iz52(8));
++      if (single && iz_q && opt.tp_size==2) {
++        static std::once_flag t;
++        std::call_once(t, [] { zlog::eprintf("IZ52_QUERY active\n"); });
++      }
++      const int rows = single && (iz_q & 1) ? 1 : qrt;
+       if (qrt > 1) {
+-        cl_kernel k = kernel("ops", defs + " -DQRT=" + std::to_string(qrt), "qsa_score_rt");
++        cl_kernel k = kernel("ops", defs + " -DQRT=" + std::to_string(rows), "qsa_score_rt");
+         int RR = R;
+         set_args(k, 0, qsa_qx_, L.pk, rr, p0, RR, qsa_sc_, lds);
+         if (hw) set_args(k, 7, hw);
+-        size_t gws[2] = {(size_t)(lds + 63) / 64 * 64, (size_t)(R + qrt - 1) / qrt}, lws[2] = {64, 1};
++        size_t gws[2] = {(size_t)(lds + 63) / 64 * 64, (size_t)(R + rows - 1) / rows}, lws[2] = {64, 1};
+         run("qsa_score", k, 2, gws, lws);
+       } else {
+         cl_kernel k = kernel("ops", defs, "qsa_score");
+@@ -435,17 +445,24 @@
+         // (up to 8 rows: the seen tiles' list too, for the decode split, where its words a thread fit, QSA_LW)
+         qsa_listed_ = T <= 8 && qsa_tl_ && attn_plan().qsl && (qmw + 255) / 256 <= 8 && QR <= 16 && 16 % QR == 0;
+         // (the scores in local memory, sized for the last row's blocks: QSA_SLMN, qsa_slm_words)
+-        const int slmn = qsa_slm_words((p0 + rr + R) / QR);
+-        const std::string sdefs = defs + (qsa_listed_ ? " -DQSA_LIST" : "") + (qsa_scan() ? " -DQSA_SCAN" : "") +
+-                                  (slmn ? " -DQSA_SLMN=" + std::to_string(slmn) : std::string());
+-        cl_kernel k = kernel("ops", sdefs, "qsa_select");
+-        set_args(k, 0, qsa_sc_, lds, rr, p0, nt, qsa_mask_, qmw);
+-        if (qsa_listed_) {
+-          int tls = qsa_tls(ctx);
+-          set_args(k, 7, qsa_tl_, tls);
++        const bool fast40 = qsa_listed_ && rr == 0 && R == T && qmw == 2048 &&
++                            qsa_tls(ctx) == 4098 && select40_route(T, p0, QR, lds, nt) &&
++                            select40(T, p0, lds);
++        if (!fast40) {
++          const int slmn = qsa_slm_words((p0 + rr + R) / QR);
++          const std::string sdefs = defs + (qsa_listed_ ? " -DQSA_LIST" : "") +
++                                    (single && qsa_listed_ && (iz_q & 2) && !slmn ? " -DIZ_MASK_WORDS" : "") +
++                                    (qsa_scan() ? " -DQSA_SCAN" : "") +
++                                    (slmn ? " -DQSA_SLMN=" + std::to_string(slmn) : std::string());
++          cl_kernel k = kernel("ops", sdefs, "qsa_select");
++          set_args(k, 0, qsa_sc_, lds, rr, p0, nt, qsa_mask_, qmw);
++          if (qsa_listed_) {
++            int tls = qsa_tls(ctx);
++            set_args(k, 7, qsa_tl_, tls);
++          }
++          size_t gws[2] = {256, (size_t)R}, lws[2] = {256, 1};
++          run("qsa_select", k, 2, gws, lws);
+         }
+-        size_t gws[2] = {256, (size_t)R}, lws[2] = {256, 1};
+-        run("qsa_select", k, 2, gws, lws);
+       }
+       static const int dbg_qsa = getenv("ARC_DBG_QSA") ? atoi(getenv("ARC_DBG_QSA")) : -1;
+       if (L.il == dbg_qsa && T > 1 && r0 + R == T) {  // (debug: scores and mask of the last row)
+@@ -755,6 +772,22 @@
+         run("attention", k, 2, gws, lws);
+         return false;
+       }
++    }
++    if (sparse38_route(T, pos0, L.qr, sparse) && qsa_mask_words(ctx) == 2048) {
++      int cap = ctx, nh = hp.n_head, nkv = hp.n_head_kv, pp = pos0, tt = T;
++      int qmw = qsa_mask_words(ctx), qr = L.qr;
++      if (opt.tp_size==2) {
++        static std::once_flag t;
++        std::call_once(t, [] { zlog::eprintf("IZ52_SPARSE active\n"); });
++      }
++      cl_kernel k = kernel("sparse38", "-cl-intel-256-GRF-per-thread", "attn_sparse38");
++      set_args(k, 0, qrope_, L.kc, L.vc, cap, nh, nkv, pp, tt, o_, qsa_mask_, qmw, qr);
++      size_t grid38[3] = {16, 4, (size_t)tt}, group38[3] = {16, 1, 1};
++      static const bool trace = std::getenv("IZ38_TRACE") != nullptr;
++      if (trace) zlog::eprintf("ROUTE38 %d %d %d\n", L.il, pp, tt);
++      launch_flops(attn_f_bytes(nkv, hp.head_dim, pos0 + T, T, nh), attn_ops(nh, hp.head_dim, pos0, T, hp.qsa_topk));
++      run("attention", k, 3, grid38, group38);
++      return false;
+     }
+     const bool split = T <= 8 && pos0 + T > 128;
+     // (the plan's qsl: the split over the row's seen tiles where qsa_select listed them (sparse rows), toward dec_sg
+diff --git a/zero/engine_setup.h b/zero/engine_setup.h
+--- a/zero/engine_setup.h
++++ b/zero/engine_setup.h
+@@ -533,6 +533,14 @@
+   }
+   // The source and the build options (opts) of a kernel: its file, read when first used, and what goes in front of it
+   std::string kernel_source(const std::string& which, const std::string& defs, const char* name, std::string& opts) {
++    if (which == "select40") {
++      opts = "-cl-std=CL3.0 -cl-mad-enable " + defs;
++      return read_file(opt.kernel_dir + "/select40.cl");
++    }
++    if (which == "sparse38") {
++      opts = "-cl-std=CL3.0 -cl-mad-enable " + defs;
++      return read_file(opt.kernel_dir + "/attn_sparse38.cl");
++    }
+     if (which == "asr" && asr_src_.empty()) {  // (the Qwen3-ASR encoder's kernels, zero/kernels/asr.cl: read when first used)
+       asr_src_ = read_file(opt.kernel_dir + "/asr.cl");
+       if (asr_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/asr.cl");
+diff --git a/zero/engine_streams.h b/zero/engine_streams.h
+--- a/zero/engine_streams.h
++++ b/zero/engine_streams.h
+@@ -36,13 +36,36 @@
+   // f32 rows alone)
+   void stream_read(const std::array<float, 3>& r, cl_mem w, int r0, int T, int Mp, int act32, cl_mem dst) {
+     static const char* defs[2] = {"", "-DSTREAM_F32"};
+-    cl_kernel k = kernel("ops", defs[act32 < 0], "stream_read");
++    // Single-step decode on dual Arc: mode 1 reduces the valid row once
++    // (the same layout as a prompt row). Mode 2 keeps 16-lane reductions
++    // and the exact accumulation order with a statically bounded loop.
++    static const int sm = getenv("IZ_NEMO_STREAM") ? atoi(getenv("IZ_NEMO_STREAM")) : 0;
++    // Copy verification processes 2..8 valid rows. Use the same 256-lane
++    // reduction as the tuned one-token path, once per valid row, not once
++    // per output block. Leave normal prompt remainders and other models alone.
++    static const bool verify_rows = getenv("IZ_NEMO_VROW") && atoi(getenv("IZ_NEMO_VROW")) == 1;
++    const bool verifying = verify_rows && (opt.pp_size==2 || iz52(2)) && sm==1 && spec_ && copy_on() && !has_mtp && T>=2 && T<=8;
++    const bool tune = sm && (T == 1 || verifying) && wide_rows(T) && hp.hc_lin && hp.n_embd == 3072 && hp.n_layer == 40 &&
++                      (opt.pp_size == 2 || iz52(1)) && opt.slots == 1 && ctx == 65536 && max_chunk == 2048;
++    cl_kernel k = kernel("ops", std::string(defs[act32 < 0]) +
++                         (tune && sm == 2 ? " -DIZ_STREAM_PREFETCH" : ""), "stream_read");
++    if (tune) {
++      static std::once_flag said;
++      std::call_once(said, [] { zlog::eprintf("IZ_NEMO_STREAM mode %d active\n", sm); });
++    }
+     struct alignas(16) F4 { float v[4]; } rd = {{r[0], r[1], r[2], 0.0f}};
+     int E = hp.n_embd, a32 = std::max(act32, 0);
+     float eps = hp.eps;
+     set_args(k, 0, x_, r0, rd, w, E, Mp, T, eps, dst, aq_, asc_, absum_, a32);
+     size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
+-    if (wide_rows(T)) run_rows_wide("stream_read", k, E, T);
++    if (tune && verifying) {
++      static std::once_flag noted;
++      std::call_once(noted, [] { zlog::eprintf("IZ_NEMO_VROW active for copy verification\n"); });
++    }
++    if (tune && sm == 1) {
++      gws[1] = T;
++      run("stream_read", k, 2, gws, lws);
++    } else if (wide_rows(T)) run_rows_wide("stream_read", k, E, T);
+     else run("stream_read", k, 2, gws, lws);
+     h8_last_K_ = -1;
+   }
+@@ -58,8 +81,26 @@
+     run("stream_write", k, 2, gws, lws);
+   }
+   void layer_streams(Layer& L, int T, int Mp) {
+-    if (L.ffn == 2) stream_read(L.hcl_read[2], L.moe_norm, 0, T, Mp, -1, hcm_);  // (before the first part writes)
+-    stream_read(L.hcl_read[0], L.attn_norm, 0, T, Mp, act32_for(false), hco_);
++    static const bool pair = getenv("IZ32_PAIR") && atoi(getenv("IZ32_PAIR")) == 1 &&
++                             getenv("IZ_NEMO_STREAM") && atoi(getenv("IZ_NEMO_STREAM")) == 1;
++    if (pair && T == 1 && L.ffn == 2 && wide_rows(T) && hp.hc_lin && hp.n_embd == 3072 && hp.n_layer == 40 &&
++        (opt.pp_size == 2 || iz52(4)) && opt.slots == 1 && ctx == 65536 && max_chunk == 2048 && act32_for(false) >= 0) {
++      static std::once_flag once;
++      std::call_once(once, [] { zlog::eprintf("IZ32_PAIR dual stream\n"); });
++      cl_kernel k = kernel("ops", "-DIZ_PAIR_READ", "stream_read");
++      struct alignas(16) F4 { float v[4]; };
++      const auto vec = [](const std::array<float,3>& a) { return F4{{a[0],a[1],a[2],0.0f}}; };
++      int r0 = 0, E = hp.n_embd, a32 = act32_for(false);
++      float eps = hp.eps;
++      F4 rd = vec(L.hcl_read[0]), rm = vec(L.hcl_read[2]);
++      set_args(k, 0, x_, r0, rd, L.attn_norm, E, Mp, T, eps, hco_, aq_, asc_, absum_, a32, rm, L.moe_norm, hcm_);
++      size_t gws[2] = {256, 2}, lws[2] = {256, 1};
++      run("stream_read", k, 2, gws, lws);
++      h8_last_K_ = -1;
++    } else {
++      if (L.ffn == 2) stream_read(L.hcl_read[2], L.moe_norm, 0, T, Mp, -1, hcm_);
++      stream_read(L.hcl_read[0], L.attn_norm, 0, T, Mp, act32_for(false), hco_);
++    }
+     if (hp.recurrent(L.il)) layer_gdn(L, T, Mp);
+     else layer_attn(L, T, Mp);
+     stream_write(L.hcl_write[0], T);
+diff --git a/zero/gemm/strategies/expert.h b/zero/gemm/strategies/expert.h
+--- a/zero/gemm/strategies/expert.h
++++ b/zero/gemm/strategies/expert.h
+@@ -94,7 +94,26 @@
+   //  moe_rg would not take the experts (its TM 16 and F % 64), which ran one pass silently)
+   const bool q2on = q2_ && q2mm_;
+   const bool rg_fits = (T <= 8 ? tm_dec : tm_std) == 16 && F % 64 == 0;
+-  x.q2f = q2on && hp.moe_std && ((T <= 8 && T < rg_min0) || !moe_rg_layer_ok(L) || !rg_fits);
++  // IQ1 has no register-decoded moe_rg path, but decode_w8 handles both
++  // IQ1 grids directly. Only allow full, two-pass tiles on both projections.
++  // Do not change generation, verification or smaller prompt remainders.
++  static const bool nemo_iq = getenv("IZ_NEMO_IQ_GEMM") && std::string(getenv("IZ_NEMO_IQ_GEMM")) == "1";
++  const auto iq1 = [](uint32_t q) { return q == GGML_IQ1_S || q == GGML_IQ1_M; };
++  static const bool tp54_flag = getenv("IZ54_GEMM") && std::string(getenv("IZ54_GEMM"))=="1";
++  // Only aligned local groups with an address table for the exact production
++  // quantization, full prompt chunks and unchanged global routing indices.
++  const bool tp54 = tp54_flag && nemo_iq && iz52_model() && tp_moe() && xc_ &&
++                    hp.n_expert==512 && moe_group_>0 && !hp.one_mixer && hp.n_embd_exp>0 &&
++                    tpe_.first==opt.tp_rank*256 && tpe_.second==tpe_.first+256 &&
++                    256%moe_group_==0 && gemm_kind()==gemm::Kind::XeHPG;
++  const bool iq_full = nemo_iq && T == 2048 && q2on && hp.hc_lin && hp.n_layer == 40 &&
++                       hp.n_embd == 3072 && hp.moe_std && !hp.inkling && !hp.ds41 && (!tp_moe() || tp54) &&
++                       (opt.pp_size == 2 || tp54) && opt.slots == 1 && ctx == 65536 && max_chunk == 2048 &&
++                       rg_fits && F == Fp && F % 256 == 0 && moe_group_ > 0 && moe_gemm_layer_ok(L) &&
++                       (iq1(L.ex_type[0]) || iq1(L.ex_type[1]) || iq1(L.ex_type[2])) &&
++                       gemm::moe_q2_gemm_types(L.ex_type[0], L.ex_type[1]) &&
++                       gemm::moe_q2_down_form(L.ex_type[2], 2) == 2;
++  x.q2f = q2on && hp.moe_std && ((T <= 8 && T < rg_min0) || (!iq_full && !moe_rg_layer_ok(L)) || !rg_fits);
+   x.q2g = q2on && !x.q2f;
+   const bool q2f = x.q2f, q2g = x.q2g;
+   // (the two-pass form's slots, 2-8 rows: ARC_MOE_TM_SMALL=1, 2, 4 or 8, else the kind's; the same terms at any size)
+@@ -190,7 +209,7 @@
+   // 0.0230 with both).
+   // (multi-GPU: not decode + GEMM, which decodes every expert of the layer, the other GPUs' too)
+   // (DeepSeek-V4.1: the per-tile kernels only, which have its clamped SwiGLU)
+-  const bool gemm_ok = moe_group_ > 0 && Fp == F && moe_gemm_layer_ok(L) && !tp_moe() && !hp.ds41;
++  const bool gemm_ok = moe_group_ > 0 && Fp == F && moe_gemm_layer_ok(L) && (!tp_moe() || (tp54 && iq_full)) && !hp.ds41;
+   const bool rg_ok = hp.moe_std && tm == 16 && (T >= rg_min || q2g) && F % 64 == 0 && moe_rg_layer_ok(L) && !hp.ds41;
+   // (multi-GPU: no decode + GEMM, so gate / up take moe_rg at every chunk size from rg_min, as the down projection
+   //  already did, instead of the per-tile kernel; ARC_TP_RG_GU=0: per tile as before)
+@@ -282,7 +301,7 @@
+   // (ARC_MOE_GEMM_Q8=1: a layer with Q8_0 gate / up at every chunk size, above moe_gemm_part_ok)
+   const bool q8_rg = gemm_ok && gemm::moe_q8_rg(L.ex_type[0], L.ex_type[1], moe_gemm_q8());
+   const bool use_rg = !ink_g && rg_ok && (rgx || (q2g && !q2gemm) || (gemm_ok && T < rg_max) || q8_rg ||
+-                                          (tp_moe() && tp_rg_gu));
++                                          (tp_moe() && tp_rg_gu && !iq_full));
+   // (a two-pass chunk whose gate / up stay on moe_rg all the same (gemm_min to rg_max: 1,152-1,279 rows on discrete
+   //  cards, a long prompt's last chunk): its down on moe_rg too, both passes. It fell to the per-tile down, which
+   //  without Q2F reads the values' plane only: one pass, silently (q2-down's default, 2026-12-23))
+@@ -340,6 +359,13 @@
+   x.dn = rg_down ? gemm::Route::ExpertRg : use_gemm || ink_dn ? gemm::Route::ExpertGemm
+          : hp.moe_std ? gemm::Route::ExpertSmall : gemm::Route::ExpertTile;
+   x.one = one && x.gu == gemm::Route::ExpertGemm && x.dn == gemm::Route::ExpertGemm;
++  if (iq_full) {
++    if (!x.q2gemm || !x.q2dn || x.q2dn_mins || x.one || x.gu != gemm::Route::ExpertGemm ||
++        x.dn != gemm::Route::ExpertGemm)
++      throw std::runtime_error("IZ_NEMO_IQ_GEMM needs both precise GEMM routes");
++    static std::once_flag said;
++    std::call_once(said, [] { zlog::eprintf("IZ_NEMO_IQ_GEMM two-pass W8 expert tiles active\n"); });
++  }
+   if (x.one && !one_said_ && (one_said_ = true))
+     LOG_INF("inferzero: the prompt's experts with one scale a column and a token, %s "
+             "(ARC_MOE_ONE; =0: a scale per block, slower)\n",
+@@ -716,7 +742,14 @@
+ void mm_expert_small_dn(const Layer& L, const gemm::ExpertParams& x, int T, cl_mem tiles, cl_mem xtab) {
+   const int E = hp.exp_embd(), F = hp.n_ff_exp, Fp = hp.n_ff_exp_pad, NU = hp.n_expert_used, tm = x.tm;
+   const int grows = x.dn_rows;
++  static const bool word = getenv("IZ32_DN") && atoi(getenv("IZ32_DN")) == 1;
++  const bool iq = word && T == 1 && tm == 1 && (L.ex_type[2] == GGML_IQ1_M || L.ex_type[2] == GGML_IQ1_S);
++  if (iq) {
++    static std::once_flag once;
++    std::call_once(once, [] { zlog::eprintf("IZ32_DN packed IQ1\n"); });
++  }
+   cl_kernel k = kernel("decode", std::string(x.dn_grf256 ? kGrf256 : "") + "-DMOE_Q -DQT=" + std::to_string(L.ex_type[2]) +
++                                     (iq ? " -DIZ_IQ1_WORD" : "") +
+                                      " -DGROWS=" + std::to_string(grows) + " -DTM=" + std::to_string(tm) +
+                                      (x.dn_rl > 1 ? " -DDN_RL=" + std::to_string(x.dn_rl) : std::string()) + expert_xdefs(x) +
+                                      (Fp != F ? " -DFV=" + std::to_string(F) : std::string()) + expert_q2f_defs(x) +
+@@ -1426,7 +1459,23 @@
+     const int mcg = x.cg, mwy = x.wy;
+     const int cg = N % (16 * mcg) == 0 ? mcg : 1;
+     const size_t ny = (std::max<size_t>(64, (size_t)cur_T_ * hp.n_expert_used / 16 / (NE / G) + G) + mwy - 1) / mwy * mwy;
+-    for (int e0 = 0; e0 < NE; e0 += G) {
++    // tp_moe_mask made the remote experts' counts zero before moe_scan.
++    // Keep the global e0 for mtstart and xtab. Scratch itself is G experts.
++    const int first54=tp_moe() ? int(tpe_.first) : 0;
++    const int end54=tp_moe() ? int(tpe_.second) : NE;
++    if (tp_moe()) {
++      if (!iz52_model() || !xc_ || !x.q2gemm || !x.q2dn || x.q2dn_mins || x.one ||
++          !G || first54%G || end54%G || end54>NE || end54-first54!=256 ||
++          only_i>=0 || only_e0>=0 || what!=7 || w8i || chk)
++        throw std::runtime_error("IZ54 unsupported sharded group");
++      static std::once_flag seen54[2][3];
++      const int rank54=opt.tp_rank;
++      std::call_once(seen54[rank54][i], [=] {
++        zlog::eprintf("IZ54 rank=%d part=%d first=%d end=%d group=%d\n",
++                      rank54,i,first54,end54,G);
++      });
++    }
++    for (int e0 = first54; e0 < end54; e0 += G) {
+       if (only_e0 >= 0 && e0 != only_e0) continue;
+       // (ARC_MOE_W8_CACHE_GB: this group's decoded copy kept; its first fill decodes every expert of it)
+       MoeW8Slot* cs = !w8i && !chk ? moe_w8_slot(L.il, i, e0 / G) : nullptr;
+diff --git a/zero/gemm/strategies/gemv.h b/zero/gemm/strategies/gemv.h
+--- a/zero/gemm/strategies/gemv.h
++++ b/zero/gemm/strategies/gemv.h
+@@ -702,7 +702,15 @@
+   const bool vk = g.vk;
+   const int grows = g.srows, split = g.split;
+   if (!w.g1k[fz] || (g.gdn_conv && !w.g1kc) || (g.ink_conv && !w.g1ki) || (g.mroute && !w.g1kr)) {
+-    const std::string defs = gemv1_defs(w, g);
++    std::string defs = gemv1_defs(w, g);
++    static const int iq = getenv("IZ32_Q") ? atoi(getenv("IZ32_Q")) : 0;
++    if (iq && g.fused && vk && split == 1 && grows == 1 && w.K == 3072 &&
++        (std::string(name) == "gemm_q" || std::string(name) == "gemm_k" || std::string(name) == "gemm_v")) {
++      if (w.type == GGML_IQ1_M || w.type == GGML_IQ1_S) defs += " -DIZ_IQ1_WORD";
++      if (iq == 2) defs += " -DIZ_K3072";
++      static std::once_flag once;
++      std::call_once(once, [] { zlog::eprintf("IZ32_Q mode %d\n",iq); });
++    }
+     if (!w.g1k[fz]) w.g1k[fz] = kernel("decode", defs, vk ? "gemv_v" : "gemv");
+     // (the same kernel with the DeltaNet conv in its epilogue: gdn_epi_, decode.cl -DGDN_CONV)
+     if (g.gdn_conv && !w.g1kc) w.g1kc = kernel("decode", defs + " -DGDN_CONV", vk ? "gemv_v" : "gemv");
+diff --git a/zero/kernels/attn_sparse38.cl b/zero/kernels/attn_sparse38.cl
+new file mode 100644
+--- /dev/null
++++ b/zero/kernels/attn_sparse38.cl
+@@ -0,0 +1,74 @@
++// Precise NemoChonk sparse prefill on Arc A770. One key per mask bit,
++// 16 query heads for one KV head, 256 dimensions, four query heads per subgroup.
++// Retain the original lane, tile order, FP32 MACs, online normalization and reductions.
++#pragma OPENCL EXTENSION cl_khr_fp16 : enable
++#pragma OPENCL EXTENSION cl_intel_subgroups : enable
++#pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
++__attribute__((intel_reqd_sub_group_size(16)))
++__kernel void attn_sparse38(__global const float* q, __global const half* kc, __global const half* vc,
++                            int ctx, int nh, int nkv, int pos0, int rows, __global float* out,
++                            __global const uint* qmask, int qmw, int qr) {
++  const int lane = get_sub_group_local_id();
++  const int hg = get_global_id(1), m = get_global_id(2);
++  if (m >= rows) return;
++  const int pos = pos0 + m;
++  __global const float* qp = q + ((size_t)m * nh + hg * 4) * 256;
++  float16 o[4];
++  float mx[4], lp[4];
++#pragma unroll
++  for (int r = 0; r < 4; ++r) { o[r] = 0.0f; mx[r] = -INFINITY; lp[r] = 0.0f; }
++
++  for (int b = 0; b <= pos / 16; ++b) {
++    const int t0 = 16 * b;
++    const uint wm = qmask[(size_t)m * qmw + (b >> 1)];
++    const uint live = (wm >> (16 * (b & 1))) & ((1u << min(16, pos - t0 + 1)) - 1u);
++    if (live == 0u) continue;
++    const bool selected = (live & (1u << lane)) != 0;
++    float s[4];
++#pragma unroll
++    for (int r = 0; r < 4; ++r) s[r] = 0.0f;
++    __global const half* krow = kc + (size_t)(t0 + lane) * 256;
++    // Only the lane's K data is conditional. Every lane must participate in the Q block reads.
++#pragma unroll 1
++    for (int c = 0; c < 16; ++c) {
++      const float16 kv = selected ? vload_half16(0, krow + 16 * c) : (float16)0.f;
++#pragma unroll
++      for (int r = 0; r < 4; ++r) {
++        const float qc = as_float(intel_sub_group_block_read((__global const uint*)(qp + r * 256 + 16 * c)));
++        float a = s[r];
++#pragma unroll
++        for (int j = 0; j < 16; ++j) a = fma(intel_sub_group_shuffle(qc, j), kv[j], a);
++        s[r] = a;
++      }
++    }
++#pragma unroll
++    for (int r = 0; r < 4; ++r) {
++      const float sv = selected ? s[r] : -INFINITY;
++      const float mn = fmax(mx[r], sub_group_reduce_max(sv));
++      const float corr = isfinite(mn) ? exp(mx[r] - mn) : 1.0f;
++      const float p = selected ? exp(sv - mn) : 0.0f;
++      lp[r] = lp[r] * corr + p;
++      o[r] *= corr;
++      mx[r] = mn;
++      s[r] = p;
++    }
++    // Consume set bits in ascending key order. Each read is uniform across the subgroup.
++#pragma unroll 1
++    for (uint remaining = live; remaining; remaining &= remaining - 1u) {
++      const int j = (int)ctz(remaining);
++      __global const ushort* vr = (__global const ushort*)(vc + (size_t)(t0 + j) * 256);
++      const float16 vv = (float16)(convert_float8(as_half8(intel_sub_group_block_read_us8(vr))),
++                                   convert_float8(as_half8(intel_sub_group_block_read_us8(vr + 128))));
++#pragma unroll
++      for (int r = 0; r < 4; ++r) o[r] = fma((float16)sub_group_broadcast(s[r], j), vv, o[r]);
++    }
++  }
++#pragma unroll
++  for (int r = 0; r < 4; ++r) {
++    const float L = sub_group_reduce_add(lp[r]);
++    const float16 ov = L > 0.0f ? o[r] / L : (float16)(0.0f);
++    __global uint* dst = (__global uint*)(out + ((size_t)m * nh + hg * 4 + r) * 256);
++    intel_sub_group_block_write8(dst, as_uint8(ov.lo));
++    intel_sub_group_block_write8(dst + 128, as_uint8(ov.hi));
++  }
++}
+diff --git a/zero/kernels/decode.cl b/zero/kernels/decode.cl
+--- a/zero/kernels/decode.cl
++++ b/zero/kernels/decode.cl
+@@ -694,9 +694,15 @@
+ #pragma unroll
+       for (int hw = 0; hw < 2; ++hw) {
+         const uint gw = hw ? g.s1 : g.s0;
++#ifdef IZ_IQ1_WORD
++        // IQ1 grid bytes are -1, 0 or 1. Bias each scaled byte so +/-1 cannot carry to its neighbour.
++        const uint biased = ((gw << 3) & 0xf8f8f8f8u) ^ 0x80808080u;
++        const uint o = (biased + (uint)(dl * 0x01010101)) ^ 0x80808080u;
++#else
+         uint o = 0;
+ #pragma unroll
+         for (int b = 0; b < 4; ++b) o |= (uint)(uchar)(char)(8 * (char)((gw >> (8 * b)) & 0xFF) + dl) << (8 * b);
++#endif
+         w[2 * l + hw] = o;
+       }
+     }
+@@ -719,9 +725,15 @@
+ #pragma unroll
+       for (int hw = 0; hw < 2; ++hw) {
+         const uint gw = hw ? g.s1 : g.s0;
++#ifdef IZ_IQ1_WORD
++        // IQ1 grid bytes are -1, 0 or 1. Bias each scaled byte so +/-1 cannot carry to its neighbour.
++        const uint biased = ((gw << 3) & 0xf8f8f8f8u) ^ 0x80808080u;
++        const uint o = (biased + (uint)(dl[l] * 0x01010101)) ^ 0x80808080u;
++#else
+         uint o = 0;
+ #pragma unroll
+         for (int b = 0; b < 4; ++b) o |= (uint)(uchar)(char)(8 * (char)((gw >> (8 * b)) & 0xFF) + dl[l]) << (8 * b);
++#endif
+         w[2 * l + hw] = o;
+       }
+     }
+@@ -2688,7 +2700,11 @@
+   const int sk0 = 0, sks = 2;
+ #endif
+   GU2_SWITCH(r0)
++#ifdef IZ_K3072
++  const int nsb = 12, ib = lane % 8, hs = lane / 8;
++#else
+   const int nsb = K / 256, ib = lane % 8, hs = lane / 8;
++#endif
+   float acc[GROWS];
+ #pragma unroll
+   for (int r = 0; r < GROWS; ++r) acc[r] = 0.0f;
+@@ -2710,6 +2726,9 @@
+     }
+     if (++dl_r == GROWS) { dl_r = 0; dl_sp += sks; }
+   }
++#endif
++#ifdef IZ_K3072
++#pragma unroll 2
+ #endif
+   for (int sp = sk0; sp < nsb; sp += sks) {
+     const int b = sp * 8 + lane;
+diff --git a/zero/kernels/gemm.cl b/zero/kernels/gemm.cl
+--- a/zero/kernels/gemm.cl
++++ b/zero/kernels/gemm.cl
+@@ -331,6 +331,10 @@
+       toku[u] = use_map ? rowmap[rl] : rl;                                                            \
+     }
+ 
++#if defined(MOE_TILES) && defined(ACT32) && !defined(XMX) && !defined(W8_INLINE) && !defined(W8I_LOAD) && !defined(TILE_TWO) && TM == 16 && (QTYPE == 100 || QTYPE == 101)
++#pragma OPENCL EXTENSION cl_intel_split_work_group_barrier : enable
++__attribute__((reqd_work_group_size(64, 1, 1)))
++#endif
+ __attribute__((intel_reqd_sub_group_size(SG)))
+ #if defined(W8_INLINE)
+ // (grid (N, (e1 - e0) x W8I_WY), local (16, W8I_WY); raw: the experts' GGUF rows, expert e's at e x N rows, or with
+@@ -436,6 +440,12 @@
+   // (a work-group may hold several sub-groups: along x the next column groups of the same tile (its activation rows
+   //  shared through L1), along y the next tiles (mostly the same expert's: its weight columns shared). Each output is
+   //  computed as with one sub-group per work-group, bit for bit)
++#if defined(MOE_TILES) && defined(ACT32) && !defined(XMX) && !defined(W8_INLINE) && !defined(W8I_LOAD) && !defined(TILE_TWO) && TM == 16 && (QTYPE == 100 || QTYPE == 101)
++#define M45_SLM 1
++  __local uint slm45[2 * 16 * 64];
++  // All work-items process the same t/s; the required workgroup shape prevents divergent barriers.
++  uint phase45 = 0;
++#endif
+   const int gc = get_global_id(0) / SG, t_end = tstart[e1];
+   for (int t = tstart[e0] + get_global_id(1); t < t_end; t += get_global_size(1)) {
+   const int e = tiles[1 + 3 * t], r0 = tiles[2 + 3 * t], nr = tiles[3 + 3 * t];
+@@ -507,6 +517,22 @@
+   TILE_AROWS(nrw, s_begin, 0, 0)
+ #endif
+   for (int s = s_begin; s < s_end; ++s) {
++#ifdef M45_SLM
++    const int off45 = (phase45++ & 1u) * 1024;
++    {
++      const int sub45 = (int)get_local_id(0) / 16;
++      const int width45 = get_local_size(0) / 16;
++      for (int row45 = sub45; row45 < 16; row45 += width45) {
++        const uint4 vec45 = intel_sub_group_block_read4((__global const uint*)(aq + (size_t)BCAST(tokl, row45) * K + s * 256));
++        const int slot45 = off45 + row45 * 64 + lane;
++        slm45[slot45     ] = vec45.s0;
++        slm45[slot45 + 16] = vec45.s1;
++        slm45[slot45 + 32] = vec45.s2;
++        slm45[slot45 + 48] = vec45.s3;
++      }
++      intel_work_group_barrier_arrive(CLK_LOCAL_MEM_FENCE);
++    }
++#endif
+ #ifdef W8I_REG
+     uint wpv[4 * DPJ], hpv[HDR];  // (this lane's column: the words and header decode_w8 writes for it)
+     {
+@@ -736,6 +762,10 @@
+       }
+ #endif
+ 
++#ifdef M45_SLM
++      // Pair once per superblock. j=0 loads independent global W8 words before using staged A.
++      if (j == 0) intel_work_group_barrier_wait(CLK_LOCAL_MEM_FENCE);
++#endif
+       // TP tokens at a time: their activation words are loaded first, then their dot products run side by side
+       // (2 or 4 * TP independent DP4a chains). Written out explicitly because for some kernels the compiler keeps
+       // this source order, and one token at a time leaves 2 chains and 1-3 loads in flight (3x slower).
+@@ -833,7 +863,11 @@
+ #ifdef DBG_NOALOAD
+         aw[p] = (uint)(m * 0x01010101 + s + j) ^ get_sub_group_local_id();
+ #elif defined(MOE_TILES)
++#ifdef M45_SLM
++        aw[p] = slm45[off45 + m * 64 + j * 16 + lane];
++#else
+         aw[p] = intel_sub_group_block_read((__global const uint*)(aq + (size_t)BCAST(tokl, m) * K + s * 256 + j * 64));
++#endif
+ #else
+         aw[p] = intel_sub_group_block_read((__global const uint*)(ap + (size_t)m * K + s * 256 + j * 64));
+ #endif
+diff --git a/zero/kernels/ops.cl b/zero/kernels/ops.cl
+--- a/zero/kernels/ops.cl
++++ b/zero/kernels/ops.cl
+@@ -211,16 +211,44 @@
+ __attribute__((intel_reqd_sub_group_size(SG)))
+ __kernel void stream_read(__global const float* x, int row_off, float4 rd, __global const float* w, int K, int M,
+                           int M_valid, float eps, __global float* hout, __global char* aq, __global float* asc,
+-                          __global ushort* absum, int act32) {
++                          __global ushort* absum, int act32
++#ifdef IZ_PAIR_READ
++                          , float4 rm, __global const float* wm, __global float* mout
++#endif
++                          ) {
++#ifdef IZ_PAIR_READ
++  // Independent groups read the same unmodified residual. Only the attention group quantizes.
++  const int m = 0;
++  if (get_group_id(1)) { rd = rm; w = wm; hout = mout; }
++#else
+   const int m = get_group_id(1);
++#endif
+   const bool valid = m < M_valid;
+   __global const float* xr = x + (size_t)(m + row_off) * 3 * K;
+   float ss = 0.0f;
++#ifdef IZ_STREAM_PREFETCH
++  // K = 3072. Keep the original lane-wise order, but load 8 triples
++  // independently before doing the dependent accumulator updates.
++  if (valid) {
++    const int lane0 = get_local_id(0);
++    for (int base = lane0; base < 3072; base += 128) {
++      float sums[8];
++#pragma unroll
++      for (int j = 0; j < 8; ++j) {
++        const int i = base + j * 16;
++        sums[j] = rd.x * xr[i] + rd.y * xr[3072 + i] + rd.z * xr[6144 + i];
++      }
++#pragma unroll
++      for (int j = 0; j < 8; ++j) ss += sums[j] * sums[j];
++    }
++  }
++#else
+   if (valid)
+     for (int i = get_local_id(0); i < K; i += get_local_size(0)) {
+       const float s = rd.x * xr[i] + rd.y * xr[K + i] + rd.z * xr[2 * K + i];
+       ss += s * s;
+     }
++#endif
+   ss = work_group_reduce_add(ss);
+   const float r = rsqrt(ss / K + eps);
+   const int lane = get_sub_group_local_id();
+@@ -236,7 +264,10 @@
+ #ifndef STREAM_F32
+     const float v[16] = {y.s0, y.s1, y.s2, y.s3, y.s4, y.s5, y.s6, y.s7,
+                          y.s8, y.s9, y.sa, y.sb, y.sc, y.sd, y.se, y.sf};
+-    quant_store16(v, s, m, M, K, aq, asc, absum, act32);
++#ifdef IZ_PAIR_READ
++    if (get_group_id(1) == 0)
++#endif
++        quant_store16(v, s, m, M, K, aq, asc, absum, act32);
+ #endif
+   }
+ }
+diff --git a/zero/kernels/ops_attn.cl b/zero/kernels/ops_attn.cl
+--- a/zero/kernels/ops_attn.cl
++++ b/zero/kernels/ops_attn.cl
+@@ -492,7 +492,11 @@
+ #pragma unroll 2
+ #endif
+     for (int c = 0; c < 16; ++c) {
++#ifdef FA_QSA
++      const float16 kv = selected ? vload_half16(0,krow+16*c) : (float16)0.0f;
++#else
+       const float16 kv = vload_half16(0, krow + 16 * c);
++#endif
+ #pragma unroll
+       for (int r = 0; r < GQL; ++r) {
+         const float qc = as_float(intel_sub_group_block_read((__global const uint*)(qp + r * 256 + 16 * c)));
+@@ -542,6 +546,9 @@
+       const float16 vv = (float16)(convert_float8(as_half8(intel_sub_group_block_read_us8(vr))),
+                                    convert_float8(as_half8(intel_sub_group_block_read_us8(vr + 128))));
+ #else
++#ifdef FA_QSA
++      if (!sub_group_broadcast((int)selected, j)) continue;
++#endif
+       const float16 vv = vload_half16(0, vb + (size_t)(t0 + j) * 256 + 16 * lane);
+ #endif
+ #pragma unroll
+diff --git a/zero/kernels/ops_flashnext.cl b/zero/kernels/ops_flashnext.cl
+--- a/zero/kernels/ops_flashnext.cl
++++ b/zero/kernels/ops_flashnext.cl
+@@ -1201,8 +1201,40 @@
+   // prefix = the ntop-th largest score; k = how many of the scores equal to it are taken (the lowest blocks)
+   const int nw = (nv + 31) / 32, per = (nw + 255) / 256, w0 = lid * per, w1 = min(nw, w0 + per);
+   uint eq = 0;
++#if defined(IZ_MASK_WORDS) && defined(QSA_LIST)
++  // Save both comparisons from a single pass. One thread owns at most
++  // QSA_LW words, in the same contiguous order as the tie-breaking scan.
++  uint higher[QSA_LW], equal[QSA_LW];
++  for (int w = w0; w < w1; ++w) {
++    uint gt = 0u, ties = 0u;
++    const int base = w * 32;
++    const int n = min(32, nv - base);
++    if (all) gt = 0xffffffffu >> (32 - n);
++    else {
++      int j = 0;
++      for (; j+3 < n; j += 4) {
++        const uint4 v = vload4(0, su + base + j);
++#pragma unroll
++        for (int z = 0; z < 4; ++z) {
++          const uint u = qsa_key(v[z]);
++          gt |= (uint)(u > prefix) << (j + z);
++          ties |= (uint)(u == prefix) << (j + z);
++        }
++      }
++      for (; j < n; ++j) {
++        const uint u = QSA_SU(base + j);
++        gt |= (uint)(u > prefix) << j;
++        ties |= (uint)(u == prefix) << j;
++      }
++    }
++    higher[w - w0] = gt;
++    equal[w - w0] = ties;
++    eq += popcount(ties);
++  }
++#else
+   if (!all)
+     for (int b = w0 * 32; b < min(nv, w1 * 32); ++b) eq += QSA_SU(b) == prefix;
++#endif
+   uint before = work_group_scan_exclusive_add(eq);
+ #ifdef QSA_LIST
+   // (each word's seen tiles as a bit mask, QSA_TPW tiles of QSA_BPT blocks a word, built as the word is: counted by
+@@ -1218,6 +1250,23 @@
+ #else
+   for (int w = w0; w < w1; ++w) {
+ #endif
++#if defined(IZ_MASK_WORDS) && defined(QSA_LIST)
++    uint bits = higher[jw];
++    uint rest = equal[jw];
++    const uint hits = popcount(rest);
++    if (before + hits <= k) bits |= rest;
++    else if (before < k) {
++      for (uint left = k - before; left > 0; --left) {
++        bits |= rest & (0u - rest);
++        rest &= rest - 1u;
++      }
++    }
++    before += hits;
++#ifdef QSA_OWN
++    const int own = (pos0 + m) / QR;
++    if (own < nv && own / 32 == w) bits |= 1u << (own % 32);
++#endif
++#else
+     uint bits = 0;
+     for (int j = 0; j < 32; ++j) {
+       const int b = w * 32 + j;
+@@ -1235,6 +1284,7 @@
+ #endif
+       bits |= (take ? 1u : 0u) << j;
+     }
++#endif
+     mask[(size_t)m * qmw + w] = bits;
+ #ifdef QSA_LIST
+     {
+diff --git a/zero/kernels/select40.cl b/zero/kernels/select40.cl
+new file mode 100644
+--- /dev/null
++++ b/zero/kernels/select40.cl
+@@ -0,0 +1,160 @@
++// Exact QSA selection on the two A770s, 1..8 decode / verification rows.
++// Keep the first 8 x 65536 scores intact. The remaining space is part of
++// qsa_sc_'s existing 256 x 65536 allocation. Each row owns 3 x 65536 words.
++// The first 8192 hold the 32 segment histograms. Control words follow.
++// The last two blocks hold the full ordered keys and original positions.
++#define WG40 __attribute__((reqd_work_group_size(256,1,1)))
++#define ROW40 (sc + (8 + 3 * row) * 65536)
++inline uint ordered40(uint x) {
++  return !(x & 0x7fffffffu) ? 0x80000000u : (x >> 31 ? ~x : x | 0x80000000u);
++}
++// Monotone partition of the sortable keys. The two tails saturate.
++// Every key in the boundary bucket is compared again at full precision.
++inline uint bin40(uint x) {
++  uint m = (x >> 31 ? x : ~x) & 0x7fffffffu;
++  uint v = clamp(m >> 20, 952u, 1079u) - 952u;
++  return x >> 31 ? 128u + v : 127u - v;
++}
++WG40 __kernel void qsa40_bins(__global uint *sc, int stride, int start) {
++  int row = get_group_id(1), seg = get_group_id(0), lane = get_local_id(0);
++  int n = start + row + 1;
++  __local uint hist[4 * 256];
++  for (int h = lane; h < 1024; h += 256) hist[h] = 0;
++  barrier(CLK_LOCAL_MEM_FENCE);
++  __global uint *buf = ROW40;
++  for (int b = seg * 2048 + lane; b < min(n, (seg + 1) * 2048); b += 256) {
++    uint d = bin40(ordered40(sc[row * stride + b]));
++    atomic_inc(hist + 256 * (lane >> 6) + d);
++  }
++  barrier(CLK_LOCAL_MEM_FENCE);
++  buf[256 * seg + lane] = hist[lane] + hist[lane + 256] + hist[lane + 512] + hist[lane + 768];
++}
++// Each segment computes the same coarse rank from the segment counts.
++// The input and output offsets preserve key order, including exact ties.
++WG40 __kernel void qsa40_gather(__global uint *sc, int stride, int start, __global uint *mask) {
++  int row = get_group_id(1), seg = get_group_id(0), lane = get_local_id(0);
++  __global uint *buf = ROW40;
++  int n = start + row + 1;
++  uint count = 0, prior = 0, bucket = 255 - lane;
++  for (int s = 0; s < (stride + 2047) / 2048; ++s) {
++    uint part = buf[256 * s + bucket];
++    count += part;
++    if (s < seg) prior += part;
++  }
++  uint inc = work_group_scan_inclusive_add(count);
++  uint exc = inc - count;
++  __local uint selected[2];
++  if (exc < 2048u && inc >= 2048u) {
++    selected[0] = bucket;
++    selected[1] = prior;
++    if (seg == 0) {
++      buf[8192] = count;
++      buf[8193] = 2048u - exc;
++    }
++  }
++  barrier(CLK_LOCAL_MEM_FENCE);
++  uint chosen = selected[0];
++  int b = seg * 2048 + 8 * lane;
++  uint8 raw = (uint8)(0);
++  if (b + 8 <= n) raw = vload8(0, sc + row * stride + b);
++  else for (int j = 0; j < n - b; ++j) raw[j] = sc[row * stride + b + j];
++  uint high = 0, hits = 0;
++#pragma unroll
++  for (int j = 0; j < 8; ++j) {
++    raw[j] = ordered40(raw[j]);
++    uint d = bin40(raw[j]);
++    high |= (uint)(b + j < n && d > chosen) << j;
++    hits |= (uint)(b + j < n && d == chosen) << j;
++  }
++  // Little-endian Xe. Each lane writes its own eight mask bits, including padding.
++  ((__global uchar*)mask)[row * 8192 + b / 8] = (uchar)high;
++  uint at = selected[1] + work_group_scan_exclusive_add(popcount(hits));
++  while (hits) {
++    uint j = ctz(hits);
++    buf[65536 + at] = raw[j];
++    buf[131072 + at] = (uint)b + j;
++    ++at;
++    hits &= hits - 1;
++  }
++}
++// One group per row refines only the boundary bucket. Large or degenerate
++// buckets keep the same ordering. No assumptions about the score range.
++WG40 __kernel void qsa40_finish(__global uint *sc, int start, __global uint *mask, __global int *tiles) {
++  int row = get_group_id(1), lane = get_local_id(0);
++  __global uint *buf = ROW40;
++  __global uint *keys = buf + 65536;
++  __global uint *indices = buf + 131072;
++  int n = start + row + 1, words = (n + 31) / 32;
++  int m = (int)buf[8192];
++  uint k = buf[8193];
++  __local uint small[4096], bits[2048], hist[1024], sel[2];
++  for (int i = lane; i < words; i += 256) bits[i] = mask[row * 2048 + i];
++  uint seed = keys[0], different = 0;
++  for (int i = lane; i < m; i += 256) {
++    uint u = keys[i];
++    if (m <= 4096) small[i] = u;
++    different |= u ^ seed;
++  }
++  uint variation = work_group_reduce_max(different);
++  barrier(CLK_LOCAL_MEM_FENCE);
++  // All unchanged high bytes can be skipped. A full tie takes the first k positions.
++  int shift = variation ? ((31 - (int)clz(variation)) & 24) : -8;
++  uint pmask = shift == 24 ? 0u : 0xffffffffu << (shift + 8);
++  uint prefix = seed & pmask;
++  for (; shift >= 0; shift -= 8) {
++    for (int i = lane; i < 1024; i += 256) hist[i] = 0;
++    barrier(CLK_LOCAL_MEM_FENCE);
++    for (int i = lane; i < m; i += 256) {
++      uint u = m <= 4096 ? small[i] : keys[i];
++      if ((u & pmask) == prefix) atomic_inc(hist + (lane >> 6) * 256 + ((u >> shift) & 255u));
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++    uint j = 255 - lane;
++    uint total = hist[j] + hist[j + 256] + hist[j + 512] + hist[j + 768];
++    uint a = work_group_scan_inclusive_add(total);
++    if (a >= k && a - total < k) {
++      sel[0] = prefix | (j << shift);
++      sel[1] = k - (a - total);
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++    prefix = sel[0];
++    k = sel[1];
++    pmask |= 255u << shift;
++    barrier(CLK_LOCAL_MEM_FENCE);
++  }
++  int per = (m + 255) / 256, lo = lane * per, hi = min(lo + per, m);
++  uint equal = 0;
++  for (int i = lo; i < hi; ++i) equal += (m <= 4096 ? small[i] : keys[i]) == prefix;
++  uint ties = work_group_scan_exclusive_add(equal);
++  for (int i = lo; i < hi; ++i) {
++    uint u = m <= 4096 ? small[i] : keys[i];
++    bool take = u > prefix || (u == prefix && ties < k);
++    ties += u == prefix;
++    if (take) {
++      uint p = indices[i];
++      atomic_or(bits + (p >> 5), 1u << (p & 31));
++    }
++  }
++  barrier(CLK_LOCAL_MEM_FENCE);
++  int cnt = 0;
++  uint seen = 0;
++  int w0 = lane * 8;
++#pragma unroll
++  for (int j = 0; j < 8; ++j) {
++    int w = w0 + j;
++    if (w < words) {
++      uint v = bits[w];
++      mask[row * 2048 + w] = v;
++      seen |= (uint)((v & 65535u) != 0) << (2 * j);
++      seen |= (uint)((v >> 16) != 0) << (2 * j + 1);
++    }
++  }
++  cnt = popcount(seen);
++  int off = work_group_scan_exclusive_add(cnt);
++  __global int *out = tiles + row * 4098;
++  if (lane == 255) out[0] = off + cnt;
++  while (seen) {
++    out[1 + off++] = 2 * w0 + (int)ctz(seen);
++    seen &= seen - 1;
++  }
++}
+diff --git a/zero/kernels/tp.cl b/zero/kernels/tp.cl
+--- a/zero/kernels/tp.cl
++++ b/zero/kernels/tp.cl
+@@ -137,3 +137,30 @@
+   const int c = get_global_id(0), r = get_global_id(1);
+   if (c < n && r < rows) dst[(size_t)r * n + c] = src[(size_t)r * ld + c];
+ }
++
++// Same order as clear plus tp_add. A peer always arrives via pinned host
++// memory. Read the local partial directly only when requested.
++__kernel void tp_set53(__global float* dst, __global const float* host, ulong off,
++                        int n, ulong stride, __global const float* own, int self) {
++  int i=get_global_id(0);
++  if(i>=n)return;
++  float v=0.0f;
++  v+=self==0 ? own[i] : host[off+i];
++  v+=self==1 ? own[i] : host[off+stride+i];
++  dst[i]=v;
++}
++
++__kernel void tp_emit53(__global float* host, ulong base, __global float* own,
++                        __global const float* y, __global const int* inv,
++                        int N, int nu, int keep) {
++  const int c = get_global_id(0), t = get_global_id(1);
++  if (c >= N) return;
++  float v = 0.0f;
++  for (int k = 0; k < nu; ++k) {
++    const int s = inv[t*nu+k];
++    if (s>=0) v+=y[(size_t)s*N+c];
++  }
++  const size_t j=(size_t)t*N+c;
++  host[base+j]=v;
++  if (keep) own[j]=v;
++}
+diff --git a/zero/mgpu/engine_pp.h b/zero/mgpu/engine_pp.h
+--- a/zero/mgpu/engine_pp.h
++++ b/zero/mgpu/engine_pp.h
+@@ -451,7 +451,12 @@
+     const char* stage_why = nullptr;
+     int stage_why_r = -1;
+     for (int r = 0; r < stages(); ++r) {
+-      if (const char* w = pipe_stage_why(*stages_[r])) {
++      const auto& e = *stages_[r];
++      if (!o.dry && pp_pipe_on() && e.xc_ && getenv("ARC_NEMO_PP_TIER"))
++        LOG_INF("TIER_CHECK stage=%d eligible=%d jit=%d cached=%.4f slots=%d pool=%.3f ctx=%d chunk=%d\n",
++                r, int(piped_tier_ok(e)), int(!e.w8_resident), double(e.xc_->cache_real_bytes())/e.xc_->all_bytes(),
++                e.opt.slots, double(e.ram_tier_cap_bytes())/e.xc_->all_bytes(),e.ctx,e.max_chunk);
++      if (const char* w = pipe_stage_why(e)) {
+         stage_why = w;
+         stage_why_r = r;
+         break;
+@@ -567,19 +572,34 @@
+     static std::atomic<bool> fired{false};
+     return !fired.exchange(true);
+   }
++  // Opt-in for the measured dual A770 text path only. Each stage owns a separate
++  // stream cache, copy engine, staging buffers and RAM tier. Never share cache
++  // state or submit a second chunk to an already busy stage.
++  static bool piped_tier_ok(const Engine& e) {
++    static const bool enabled = getenv("ARC_NEMO_PP_TIER") && std::string(getenv("ARC_NEMO_PP_TIER")) == "1";
++    if (!enabled || !e.hp.hc_lin || !e.hp.moe || e.hp.n_layer != 40 || e.hp.n_embd != 3072 ||
++        !e.stream_ || !e.xc_ || e.opt.slots != 1 || e.has_mtp || e.opt.pp_size != 2 ||
++        e.max_chunk != 2048 || e.ctx != 65536 || e.by_segments(e.max_chunk)) return false;
++    // JIT dense W8 is legal for one chunk. Force the normal chunk path
++    // by construction (job.T <= max_chunk); never pass a layer-major segment.
++    const auto& x = *e.xc_;
++    const auto all = x.all_bytes();
++    return all && x.cache_real_bytes() >= all * 8 / 10 && e.ram_tier_cap_bytes() >= all &&
++           !x.st.complement();
++  }
+   static const char* pipe_stage_why(const Engine& e) {
+     if (e.dfl_) return "DFlash2 drafter";
+     if (e.plan_on()) return "memory planner";
+     if (e.kit_rec_) return "kit recording";
+     const bool all_cached = e.hp.moe && e.stream_ && e.all_experts_cached();
+-    if (!all_cached && e.by_segments(e.max_chunk + 1))
++    if (!all_cached && e.by_segments(e.max_chunk + 1) && !piped_tier_ok(e))
+       return (e.hp.moe && e.stream_) ? "partial expert cache (layer-major)" : "layer-major";
+     return nullptr;
+   }
+   bool pipe_experts_ok() const {
+     for (int r = 0; r < stages(); ++r) {
+       const Engine& e = *stages_[r];
+-      if (e.hp.moe && e.stream_ && !e.all_experts_cached()) return false;
++      if (e.hp.moe && e.stream_ && !e.all_experts_cached() && !piped_tier_ok(e)) return false;
+     }
+     return true;
+   }
+@@ -745,7 +765,32 @@
+       e.profile = last.profile;
+     }
+     auto want_ckpt = [&](int p) { return std::binary_search(ck_want.begin(), ck_want.end(), p); };
+-    const int nch = (n + step - 1) / step;
++    // One optional, aligned cut *within the last chunk* of this
++    // pipeline. Both workers receive the same offsets, token counts and
++    // completion marks. Preserve the per-stage rollback on cancellation.
++    const int nc37=(n+step-1)/step;
++    int cut37=n;
++    if (!ck_want.empty() && n>=8192 && step==2048 && piped_tier_ok(last) &&
++        getenv("IZ37_PIPE_TAIL") && last.opt.slots==1) {
++      const int q=ck_want.back()-pos0;
++      if (q>=(nc37-1)*step+128 && q<=n-32 && q%16==0)cut37=q;
++    }
++    const int nch=nc37+(cut37<n);
++    const auto off37=[&](int k){return k<nc37?k*step:k==nc37?cut37:n;};
++    // Give both GPUs a shorter sustained burst before decode. Dispatch the same jobs and preserve
++    // the order, offsets, checkpoint set, cancellation points and the existing double buffer.
++    const int stagger38 = [&] {
++      const char *on = std::getenv("IZ38_KV"), *tail = std::getenv("IZ38_END");
++      if (!on || on[0] != '1' || on[1] || !tail || !tail[0] || tail[1] ||
++          tail[0] < '1' || tail[0] > '9' || n < 32768 || S != 2 || step != 2048 ||
++          last.ctx != 65536 || last.opt.slots != 1 || !piped_tier_ok(last)) return 0;
++      return tail[0]-'0';
++    }();
++    if (stagger38 && std::getenv("IZ38_TRACE"))
++      LOG_INF("IZ38 staggered last %d full-size chunks out of %d inputs=%d\n", stagger38, nc37, n);
++    if (cut37<n) LOG_INF("IZ37_PIPE split=%d suffix=%d total=%d\n",pos0+cut37,n-cut37,n);
++    if (piped_tier_ok(last))
++      LOG_INF("NEMO_PP_TIER active chunks=%d step=%d tokens=%d\n", nch, step, n);
+     const auto fail_out = [&](bool s0_ran) {
+       if (!served) {
+         try {
+@@ -777,14 +822,19 @@
+         fail_out(c > 0);
+         std::rethrow_exception(err0);
+       }
+-      const int cc = c * step, Tc = std::min(step, n - cc);
++      const int cc=off37(c), Tc=off37(c+1)-cc;
++      if (getenv("IZ_LONG_CSV") && piped_tier_ok(last) && ((c & 7) == 0 || c+1 == nch))
++        LOG_INF("TIER_PROGRESS stage0=%d/%d\n", c+1, nch);
+       const bool has_next = c + 1 < nch;
+       const bool stop_after_c = has_next && last_cancel && last_cancel();
+-      if (has_next && !stop_after_c) {
+-        const int c1 = (c + 1) * step, T1 = std::min(step, n - c1);
++      const bool next_job38 = has_next && !stop_after_c;
++      const bool tail38 = stagger38 && off37(c+1) >= (n / step - stagger38) * step;
++      auto submit38 = [&] {
++        const int c1=off37(c+1), T1=off37(c+2)-c1;
+         pipe_start({tokens + c1, (c + 1) & 1, c + 1, T1, (n - c1 - T1) + outer_more, want_ckpt(pos0 + c1 + T1)});
+         inflight = true;
+-      }
++      };
++      if (next_job38 && !tail38) submit38();
+       zrt::cur = zrt::devs[gpu_of(S - 1, S)];
+       try {
+         if (c == 0 && pp_pipe_fault_once("1"))
+@@ -799,6 +849,7 @@
+           last.ckpt_take_local();
+         }
+         if (last.progress) last.progress(cc + Tc, n);
++        if (next_job38 && tail38) submit38();
+       } catch (...) {
+         if (inflight) {
+           (void)pipe_wait();
+@@ -811,6 +862,13 @@
+         for (int r = 0; r < S; ++r) stages_[r]->ckpt_drop_after_local(pos0);
+         throw Engine::Cancelled();
+       }
++    }
++    if (piped_tier_ok(last)) {
++      for (int r = 0; r < S; ++r)
++        if (stages_[r]->pos != pos0 + n) {
++          fail_out(true);
++          throw std::runtime_error("incomplete NemoChonk chunk pipeline");
++        }
+     }
+     return last_logits;
+   }
+diff --git a/zero/mgpu/engine_tp.h b/zero/mgpu/engine_tp.h
+--- a/zero/mgpu/engine_tp.h
++++ b/zero/mgpu/engine_tp.h
+@@ -355,6 +355,16 @@
+   CL_CHECK(clEnqueueNDRangeKernel(cl_.queue, k, 1, nullptr, &g, &l, 0, nullptr, nullptr));  // (no profiling there)
+ }
+ 
++inline int Engine::latent53_mode(int rows, int tokens) const {
++  static const int bits=[] {
++    auto p=std::getenv("IZ53_SUM");
++    const int bits= p ? std::clamp(std::atoi(p),0,31) : 0;
++    return (bits&16) && bits!=26 && bits!=30 ? 0 : bits;
++  }();
++  if (!bits || tokens<1 || tokens>8 || !iz52_model() || hp.one_mixer || hp.n_embd_exp<=0 ||
++      hp.n_embd_exp>hp.n_embd || !tp_ || tp_->n!=2 || tp_->p2p || tp_rs_rows(rows,2)) return 0;
++  return bits;
++}
+ inline void Engine::tp_reduce_at(int rows, const TpSum& a) {
+   TpComm& c = *tp_;
+   const int r = opt.tp_rank, E = hp.n_embd;
+@@ -378,7 +388,11 @@
+       for (;;) std::this_thread::sleep_for(std::chrono::seconds(60));
+     }
+   }
+-  const size_t n = (size_t)rows * E;
++  const size_t whole53=(size_t)rows*E;
++  if (a.mode53 && (a.bg || c.p2p || c.n!=2 || a.valid53<1 || (size_t)a.valid53>whole53 ||
++                   tp_rs_rows(rows,2) || a.x!=lat_ || a.part!=tp_part_))
++    throw std::runtime_error("IZ53 invalid reduction");
++  const size_t n = (a.mode53 & 8) ? size_t(a.valid53) : whole53;
+   if (n > c.slot_floats) throw std::runtime_error("tensor parallel: more rows than the shared buffer holds");
+   tp_build();      // (the sum thread: both made before it starts, tpo_begin)
+   tp_wrap_host();
+@@ -394,6 +408,15 @@
+     stride = n;
+     for (int k = 0; k < c.n; ++k)
+       ZE_CHECK(zeCommandListAppendMemoryCopy(zrt::imm(), c.inbox[k] + (off + (size_t)r * stride) * 4, a.part->ptr, n * 4, nullptr, 0, nullptr));
++  } else if (a.mode53 & 16) {
++    const int width=hp.n_embd_exp;
++    if (width!=768 || n%width || n==0 || n/width>8 || c.n!=2 || a.bg || !tp_host_)
++      throw std::runtime_error("IZ53 emit size");
++    const cl_ulong dst53=off+stride*r;
++    const int local53=(a.mode53 & 4)!=0;
++    set_args(k_tp_emit53_,0,tp_host_,dst53,a.part,my_,minv_,width,hp.n_expert_used,local53);
++    size_t g53[2]={(size_t)width,n/width},l53[2]={256,1};
++    run("tp_emit53",k_tp_emit53_,2,g53,l53);
+   } else {
+     ZE_CHECK(zeCommandListAppendMemoryCopy(zrt::imm(), c.host + off + (size_t)r * stride, a.part->ptr, n * 4, nullptr, 0, nullptr));
+   }
+@@ -431,8 +454,14 @@
+   ++c.reduces[r];
+   int nn = (int)n, np = c.n;
+   if (p2p) tp_inbox_fence(c, r, h);
+-  set_args(ks.add, 0, a.x, p2p ? tp_in_ : tp_host_, off, nn, np, stride);
+-  tp_run(a, "tp_add", ks.add, (n + 255) / 256 * 256, 256);
++  if (a.mode53) {
++    const int self=(a.mode53 & 4) ? r : -1;
++    set_args(k_tp_set53_,0,a.x,tp_host_,off,nn,stride,a.part,self);
++    tp_run(a,"tp_set53",k_tp_set53_,(n+255)/256*256,256);
++  } else {
++    set_args(ks.add, 0, a.x, p2p ? tp_in_ : tp_host_, off, nn, np, stride);
++    tp_run(a, "tp_add", ks.add, (n + 255) / 256 * 256, 256);
++  }
+   c.half[r] = h ^ 1;
+ }
+ 
+diff --git a/zero/mgpu/engine_tp_shard.h b/zero/mgpu/engine_tp_shard.h
+--- a/zero/mgpu/engine_tp_shard.h
++++ b/zero/mgpu/engine_tp_shard.h
+@@ -180,6 +180,7 @@
+   std::deque<std::vector<uint8_t>> tp_keep_;               // (the cut tensors' bytes, freed after the load: tp_loaded)
+   std::unordered_map<std::string, GgufTensor> tp_cut_;     // (name -> this shard's part)
+   using TpRuns = std::vector<std::pair<int64_t, int64_t>>;  // [begin, end) ranges, in order
++  cl_kernel k_tp_emit53_=nullptr, k_tp_set53_=nullptr;
+   cl_kernel k_tp_add_ = nullptr, k_tp_pack_ = nullptr;
+   cl_kernel k_tp_half_ = nullptr, k_tp_rs_sum_ = nullptr, k_tp_rs_add_ = nullptr;  // (the f16 reduce-scatter)
+   cl_kernel k_tp_rs_add_r_ = nullptr;  // (its pipelined form, ARC_TP_PIPE)
+@@ -494,13 +495,33 @@
+   // the latent experts' combine: this shard's experts, rows of n_embd_exp, summed over the shards into lat_ (the shared
+   // expert is whole on every shard). The sum adds rows of n_embd: the latent rows, one after the other, fill the first
+   // of them, the last one's rest zeros
++  int latent53_mode(int rows, int tokens) const;
+   void tp_moe_combine_latent(int T) {
+     int N = hp.n_embd_exp, nu = hp.n_expert_used, shared = 0;
+     const int rows = (int)(((size_t)T * N + hp.n_embd - 1) / hp.n_embd);
+-    fill(tp_part_, (size_t)rows * hp.n_embd * 4);
+-    set_args(k_tp_moe_combine_, 0, tp_part_, msh_, sgate_, my_, minv_, N, nu, shared);
+-    size_t gws[2] = {((size_t)N + 255) / 256 * 256, (size_t)T}, lws[2] = {256, 1};
+-    run("moe_combine", k_tp_moe_combine_, 2, gws, lws);
++    const int trial=latent53_mode(rows,T);
++    const bool vec=(trial & 1) && N%4==0;
++    if (trial) {
++      static std::once_flag said;
++      std::call_once(said, [=] { zlog::eprintf("IZ53 latent=%d modes=%d vector=%d\n",N,trial,int(vec)); });
++    }
++    // The stock path and all prompt reduce-scatter calls still clear the full
++    // padded packet. In mode 8 there is no observer for the trailing lanes.
++    if (trial & 16) {
++      tp_reduce_at(rows,TpSum{lat_,tp_part_,false,trial,T*N});
++      return;
++    }
++    if (!(trial & 8)) fill(tp_part_, (size_t)rows * hp.n_embd * 4);
++    const auto combine=vec ? k_tp_moe_combine_vec_ : k_tp_moe_combine_;
++    set_args(combine, 0, tp_part_, msh_, sgate_, my_, minv_, N, nu, shared);
++    size_t gws[2] = {((size_t)(vec ? N/4 : N) + 255) / 256 * 256, (size_t)T}, lws[2] = {256, 1};
++    run("moe_combine", combine, 2, gws, lws);
++    if (trial & (2 | 4 | 8)) {
++      // Destination is overwritten. Keep the original copy, completion wait,
++      // inter-rank barrier and two alternating host buffer halves.
++      tp_reduce_at(rows,TpSum{lat_,tp_part_,false,trial,T*N});
++      return;
++    }
+     if (hp.one_mixer) tp_sum_into(x_, rows, false);  // (the residual's own width: added to it)
+     else tp_sum_into(lat_, rows, true);
+   }
+@@ -739,6 +760,7 @@
+   struct TpSum {
+     cl_mem x = nullptr, part = nullptr;
+     bool bg = false;
++    int mode53=0, valid53=0;
+   };
+   struct TpKs { cl_kernel add, half, rs_sum, rs_add, rs_add_r; };
+   void tp_reduce(int rows) { tp_sum_into(x_, rows, false); }  // (zero/engine_tp.h)
+@@ -803,6 +825,8 @@
+     progs_.push_back(p);
+     tp_prog_ = p;
+     k_tp_add_ = cl_.kernel(p, "tp_add");
++    k_tp_set53_=cl_.kernel(p,"tp_set53");
++    k_tp_emit53_=cl_.kernel(p,"tp_emit53");
+     k_tp_pack_ = cl_.kernel(p, "tp_pack");
+     k_tp_half_ = cl_.kernel(p, "tp_half");
+     k_tp_rs_sum_ = cl_.kernel(p, "tp_rs_sum");
+diff --git a/zero/nemo_copy_plan.h b/zero/nemo_copy_plan.h
+new file mode 100644
+--- /dev/null
++++ b/zero/nemo_copy_plan.h
+@@ -0,0 +1,179 @@
++#pragma once
++#include <algorithm>
++#include <vector>
++#include <cstdlib>
++
++// Request-local copy policy for single-slot, two-stage NemoChonk. No logits,
++// token ids or references into the prompt survive a step. Only call settle
++// with the accepted prefix length returned by ordinary model verification.
++struct NemoCopyPlan {
++  int mode=0, trim=0, pending=0, pause=0, refused=0, offered=0, hits=0, window=0;
++  int calls=0, weak=0, pauses=0, skipped=0, rounds=0, proposed=0, accepted=0, clipped=0;
++  int prompt=-1;
++  // Modes 4+ use a local reverse chain. Never store prompt text or borrow
++  // an input buffer. Every position is rechecked against the current history.
++  std::vector<int> first37,prev37;
++  static unsigned bucket37(int a,int b,int c) {
++    unsigned x=unsigned(a)*0x9e3779b1u ^ unsigned(b)*0x85ebca6bu ^ unsigned(c)*0xc2b2ae35u;
++    return (x^(x>>16)) & 16383u;
++  }
++  int index37(const std::vector<int>& h,int tok) {
++    int n=int(h.size());
++    if (first37.empty() || int(prev37.size())>=n) {
++      first37.assign(16384,-1); prev37.assign(2,-1);
++    }
++    for (int j=int(prev37.size());j<n;++j) {
++      unsigned b=bucket37(h[j-2],h[j-1],h[j]);
++      prev37.push_back(first37[b]); first37[b]=j;
++    }
++    return first37[bucket37(h[n-2],h[n-1],tok)];
++  }
++  int seen_length37=-1;
++  // Savings in 1/100 of a plain step. Fixed ratios, based on the Arc pair's
++  // observed verify+settle cost; no wall clock or cross-request decisions.
++  int credit37=0, wide37=0;
++  int trials37[3]{},hits37[3]{},cost37[3]{},tier37=0;
++  // Decide once, before generation. The supplied length includes any cached prefix.
++  bool eligible51=false;
++  void select51(int full_prompt, bool plain) {
++    eligible51=plain && full_prompt>0 && full_prompt<128;
++  }
++  int policy47() const {
++    static const int v=[](){auto p=std::getenv("IZ47_POLICY");return p ? std::clamp(std::atoi(p),0,3) : 0;}();
++    return eligible51 ? v : 0;
++  }
++  int fit47[4][7]{},tried47[4][7]{},band47=0;
++  void settle(int taken) {
++    if (!pending) return;
++    taken=std::clamp(taken,0,pending);
++    if (mode==7) {
++      if (policy47()&2) for (int i=0;i<pending && i<7;++i) {
++        int &a=fit47[band47][i], &b=tried47[band47][i];
++        if (b>=16) {a/=2;b/=2;}
++        a+=taken>i; ++b;
++      }
++      ++trials37[tier37]; hits37[tier37]+=taken; cost37[tier37]+=pending;
++      if (trials37[tier37]>=12) {
++        trials37[tier37]/=2; hits37[tier37]/=2; cost37[tier37]/=2;
++      }
++    } else if (mode>=5) {
++      constexpr int cost37[]={100,151,177,205,248,276,300,320};
++      credit37=std::clamp(credit37+100*(1+taken)-cost37[std::min(7,pending)],-1200,1200);
++    }
++    ++rounds;
++    accepted+=taken; proposed+=pending;
++    offered+=pending; hits+=taken; pending=0;
++    refused=taken==0 ? refused+1 : 0;
++    ++window;
++    if (refused>=2 || (window>=4 && hits*5 < offered*2)) {
++      // If nothing was usable, avoid repeated full rechecks while the
++      // response is being rewritten rather than copied.
++      pause=(mode==3 && hits==0) ? 128 : 24;
++      ++pauses;
++      offered=hits=window=refused=0;
++    } else if (window>=4) {
++      offered=hits=window=0;
++    }
++  }
++  std::vector<int> next(const std::vector<int>& h, int tok, int limit) {
++    const int n=(int)h.size();
++    if (mode>=4) {
++      // Even while paused do not overlook a rewind of accepted history.
++      if (n<=seen_length37) {first37.clear(); prev37.clear();}
++      seen_length37=n;
++    }
++    if (prompt<0) prompt=n;
++    ++calls;
++    // Small prompts rarely amortize the cost of multi-row verification.
++    // Preserve ordinary one-token arithmetic throughout that request.
++    if (mode==3 && prompt<128) return {};
++    if (pause>0) { --pause; ++skipped; return {}; }
++    if (n<4 || limit<1) return {};
++    // One backwards scan. Track most recent equal-length matches, plus
++    // support for the proposed continuation, without touching future tokens.
++    int best=0, at=-1, recent[12], nr=0, lengths[12];
++    const bool multi=mode==7 && (policy47()&1);
++    const int top=std::min(multi?32:16,n);
++    const int start37=mode>=4?index37(h,tok):(mode==3?std::min(n,prompt):n)-1;
++    for (int j=start37;j>=3;j=mode>=4?prev37[j]:j-1) {
++      if (h[j]!=tok || h[j-1]!=h[n-1] || h[j-2]!=h[n-2] || (!multi && h[j-3]!=h[n-3])) continue;
++      int k=multi?3:4;
++      while (k<top && k<=j && h[j-k]==h[n-k]) ++k;
++      if (k>best) { best=k; at=j; }
++      if (nr<(multi?12:4)) { lengths[nr]=k;recent[nr++]=j; }
++      if (best==top && nr==(multi?12:4)) break;
++    }
++    if (at<0) return {};
++    auto token=[&](int j){ return j==n ? tok : h[j]; };
++    if (multi && best<=9 && nr>1) {
++      // A recent, equally long repeat wins ties. Shorter suffixes vote for
++      // a continuation only when they agree on the next pair.
++      int high=-1;
++      for(int i=0;i<nr;++i) {
++        int u=recent[i], k=lengths[i];
++        if(k<best-1 || u+2>n) continue;
++        int score=4*k;
++        for(int m=0;m<nr;++m) {
++          int v=recent[m];
++          if(m==i || v+2>n || lengths[m]<best-2) continue;
++          if(token(u+1)==token(v+1) && token(u+2)==token(v+2)) score+=3;
++        }
++        if(score>high && score>=4*best) { high=score; at=u; }
++      }
++    }
++    int end=mode==3 ? std::min(n,prompt)-1 : n;
++    const int cap=std::min(limit,end-at);
++    if (cap<1) return {};
++    int count=0, agree=0;
++    for (int x=0;x<nr;++x) {
++      const int j=recent[x];
++      if (j==at) continue;
++      int k=0;
++      while (k<cap && j+k<end && token(j+k+1)==token(at+k+1)) ++k;
++      if (k>=2) { ++count; agree=std::max(agree,k); }
++    }
++    // Avoid guessing a new continuation after a weak prefix. A long exact
++    // span can also signal quotation from a unique passage.
++    const bool profitable=mode>=5 && mode<=6 && rounds>=3 && accepted>=16 && !refused &&
++        4*accepted>=3*proposed && credit37>=200;
++    const int threshold=mode==3?12:mode==7?5:profitable?(mode==5?7:5):10;
++    if (mode>=2 && !count && best<threshold) { ++weak; return {}; }
++    if (mode==7) {
++      tier37=best>=10?2:count?1:0;
++      if (tier37<2 && trials37[tier37]>=4 &&
++          hits37[tier37]*3<cost37[tier37] && calls%16!=0) { ++weak; return {}; }
++    }
++    int d=cap;
++    if (trim && agree>=2 && agree<d) d=agree;
++    if (trim && !agree && best<8) d=std::min(d,2);
++    if (mode==7 && tier37==1 && best<6 && count==1)d=std::min(d,3);
++    if ((profitable || mode==7) && !count && best<10) {
++      ++wide37;
++      d=std::min(d,best>=7?4:2);
++    }
++    if (mode==7 && (policy47()&2)) {
++      // Select the best expected saving in units of 0.01 plain steps.
++      band47=best>=10?3:count?2:best>=7?1:0;
++      constexpr int prior[4][7]={{65,43,29,18,12,7,4},{80,65,53,45,33,26,20},
++                                   {87,77,69,61,52,43,36},{95,90,85,80,75,70,65}};
++      constexpr int cost[]={100,151,177,205,248,276,300,320};
++      int bound=std::min(7,cap);
++      if(agree && best<10) bound=std::min(bound,agree);
++      if(band47==0) bound=std::min(bound,2);
++      int bestgain=0,total=100,prev=100;
++      d=0;
++      for(int i=0;i<bound;++i) {
++        prev=std::min(prev,(4*prior[band47][i]+100*fit47[band47][i])/(4+tried47[band47][i]));
++        total+=prev;
++        if(total-cost[i+1]>bestgain) { bestgain=total-cost[i+1];d=i+1; }
++      }
++      if(!d) {++weak;return {};}
++    }
++    if (d<cap) ++clipped;
++    pending=d;
++    std::vector<int> v;
++    v.reserve(d);
++    for (int k=1;k<=d;++k) v.push_back(token(at+k));
++    return v;
++  }
++};
+diff --git a/zero/runz.cpp b/zero/runz.cpp
+--- a/zero/runz.cpp
++++ b/zero/runz.cpp
+@@ -508,6 +508,97 @@
+   auto ms_since = [](std::chrono::steady_clock::time_point t) {
+     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+   };
++  // Optional fixed-length, single-load replay. No prompt reuse or EOS early exit.
++  if (const char* path = std::getenv("IZ_LONG_CSV")) {
++    if (gpus != 2 || el.has_mtp || bench_pp || toks.size() != 2048 || !zrt::launch_stats) {
++      zlog::eprintf("replay needs 2048 short ids, two GPUs, no MTP and ARC_LAUNCH_STATS=1\n");
++      return 2;
++    }
++    for (int s = 0; s < 2; ++s)
++      if (pp.stage(s).max_chunk != 2048 || pp.stage(s).ctx != 65536) return 3;
++    std::ifstream f(path);
++    std::vector<int> longer;
++    int id;
++    while (f >> id) {
++      longer.push_back(id);
++      if (longer.size() > 63488) return 4;
++      if (f.peek() == ',') f.get();
++    }
++    if (!f.eof() || longer.size() != 63488) return 4;
++    auto valid = [&](int t) { return t >= 0 && t < el.hp.n_vocab; };
++    if (!std::all_of(longer.begin(), longer.end(), valid) || !std::all_of(toks.begin(), toks.end(), valid)) return 5;
++    for (int r = 0; r < 3; ++r) {
++      const auto& input = r == 2 ? longer : toks;
++      const int n = r == 2 ? 256 : 96;
++      el.reset();
++      el.iz_copy_begin();
++      std::vector<int> ids;
++      ids.reserve(n);
++      auto launches = [](int gpu) { return (unsigned long long)zrt::devs[gpu]->ln_n.load(); };
++      const auto b0 = launches(0), b1 = launches(1);
++      printf("BEGIN %d %zu\n", r, input.size());
++      fflush(stdout);
++      const auto t0 = std::chrono::steady_clock::now();
++      const auto& first = el.forward(input.data(), (int)input.size());
++      int token = (int)logit_scan::first_max(first.data(), first.size());
++      const double pre = ms_since(t0);
++      const auto p0 = launches(0), p1 = launches(1);
++      printf("PREFILL %d %.6f %llu %llu\n", r, pre, p0 - b0, p1 - b1);
++      fflush(stdout);
++      ids.push_back(token);
++      const auto t1 = std::chrono::steady_clock::now();
++      int n_draft=0, n_accepted=0, rounds=0;
++      double verify_ms=0;
++      std::vector<int> history;
++      if (el.copy_on()) history.assign(input.begin(), input.end());
++      while ((int)ids.size() < n) {
++        std::vector<int> draft;
++        const int space=n - (int)ids.size();
++        if (el.copy_on() && space > 1)
++          draft = el.mtp_draft(token, std::min(space-1,el.opt.mtp_drafts), &history);
++        if (el.copy_on()) history.push_back(token);
++        if (draft.empty()) {
++          const auto& next = el.forward(&token, 1);
++          token = (int)logit_scan::first_max(next.data(), next.size());
++        } else {
++          const auto start_verify=std::chrono::steady_clock::now();
++          const auto& rows=el.verify(token, draft);
++          const size_t vocab=el.hp.n_vocab;
++          if (rows.size() < vocab*(1+draft.size())) return 8;
++          int accept=0;
++          for (;;) {
++            token = (int)logit_scan::first_max(rows.data()+vocab*accept,vocab);
++            if (accept == (int)draft.size() || token != draft[accept]) break;
++            ids.push_back(token);
++            history.push_back(token);
++            ++accept;
++          }
++          el.verify_done(accept);
++          ++rounds;
++          n_draft += (int)draft.size();
++          n_accepted += accept;
++          verify_ms += ms_since(start_verify);
++        }
++        ids.push_back(token);
++      }
++      const double gen = ms_since(t1);
++      el.iz_copy_summary();
++      printf("DRAFT %d %d %d %d %.3f\n", r, rounds,n_draft,n_accepted,verify_ms);
++      for (int z=0;z<2;++z)
++        if (pp.stage(z).pos != int(input.size())+n-1) return 9;
++      const auto g0 = launches(0), g1 = launches(1);
++      printf("DECODE %d %.6f %llu %llu\n", r, gen, g0 - p0, g1 - p1);
++      printf("IDS %d", r);
++      for (int t : ids) printf(" %d", t);
++      printf("\n");
++      fflush(stdout);
++      for (int s = 0; s < 2; ++s)
++        printf("CACHE %d %d %s\n", r, s, pp.stage(s).expert_stats().c_str());
++      fflush(stdout);
++      if (p0 <= b0 || p1 <= b1 || g0 <= p0 || g1 <= p1) return 7;
++    }
++    return 0;
++  }
+   const std::vector<int> prompt = bench_pp > 0 ? bench_prompt(toks, bench_pp) : toks;
+   const bool made_up = bench_pp > 0 && toks.empty();
+   if (prompt.empty()) { zlog::eprintf("no tokens\n"); return 1; }
+diff --git a/zero/xe2/engine_xe2.h b/zero/xe2/engine_xe2.h
+--- a/zero/xe2/engine_xe2.h
++++ b/zero/xe2/engine_xe2.h
+@@ -1233,3 +1233,56 @@
+     else if (getenv("ARC_X16_TRY")) zlog::eprintf("inferzero: f16 XMX check: largest error %.2e of the result\n", worst);
+     return bad.empty();
+   }
++
++
++  // Only the measured A770 layout. Scores occupy rows 0..7 of qsa_sc_,
++  // leaving 248 full rows available. The kernels reuse just 24 of them.
++  bool select40_route(int rows, int pos, int qr, int stride, int count) const {
++    static const bool enabled = [] {
++      const char* opt40 = std::getenv("IZ40_SELECT");
++      return opt40 && std::string(opt40) == "1";
++    }();
++    // INT8 decode consumes the same ordered list of selected KV tiles.
++    static const bool int8_select = [] {
++      const char* value = std::getenv("IZ65_INT8_SELECT");
++      return value && std::string(value) == "1";
++    }();
++    const bool allow_int8 = int8_select && iz52(16) && kv8_win() == 0 && kv8_ring() == 0;
++    return enabled && rows >= 1 && rows <= 8 && pos >= 8192 && pos <= 65536 - rows &&
++           stride == pos + rows && count == 2048 && qr == 1 && ctx == 65536 && hp.qsa_ln &&
++           !hp.qsa_own && hp.qsa_dim == 128 && hp.qsa_heads == 4 && hp.hc_lin &&
++           hp.n_layer == 40 && hp.n_embd == 3072 && hp.n_head == 16 && hp.n_head_kv == 1 &&
++           hp.head_dim == 256 && (opt.pp_size == 2 || iz52(16)) && opt.slots == 1 && (!opt.attn_int8 || allow_int8) &&
++           gemm_kind() == gemm::Kind::XeHPG && zrt::pci_device_id() == 0x56a0 && !zrt::integrated();
++  }
++  bool select40(int rows, int pos, int stride) {
++    // Build all three before the first dispatch so an unsupported build uses the full reference path.
++    const auto bins = kernel_soft("select40", "", "qsa40_bins");
++    const auto gather = kernel_soft("select40", "", "qsa40_gather");
++    const auto finish = kernel_soft("select40", "", "qsa40_finish");
++    if (!bins || !gather || !finish) return false;
++    static std::once_flag noted;
++    std::call_once(noted, [] { zlog::eprintf("IZ40_SELECT ordered QSA 2048, rows 1..8, scratch reused\n"); });
++    size_t g[2] = {256u * size_t((stride + 2047) / 2048), size_t(rows)}, l[2] = {256, 1};
++    set_args(bins, 0, qsa_sc_, stride, pos);
++    set_args(gather, 0, qsa_sc_, stride, pos, qsa_mask_);
++    set_args(finish, 0, qsa_sc_, pos, qsa_mask_, qsa_tl_);
++    run("qsa40_bins", bins, 2, g, l);
++    run("qsa40_gather", gather, 2, g, l);
++    g[0] = 256;
++    run("qsa40_finish", finish, 2, g, l);
++    return true;
++  }
++
++  // Local opt-in, measured on the dual A770. Leave small inputs and verification on the usual path.
++  bool sparse38_route(int rows, int start, int qr, bool sparse) const {
++    static const bool enabled = [] {
++      const char* v = std::getenv("IZ38_KV");
++      return v && std::string(v) == "1";
++    }();
++    return enabled && sparse && rows >= 16 && rows <= 2048 && start >= 2048 && start <= 65536 - rows &&
++           qr == 1 && ctx == 65536 && hp.qsa_topk == 2048 && hp.hc_lin && hp.n_layer == 40 &&
++           hp.n_embd == 3072 && hp.n_head == 16 && hp.n_head_kv == 1 && hp.head_dim == 256 &&
++           (opt.pp_size == 2 || iz52(32)) && opt.slots == 1 && gemm_kind() == gemm::Kind::XeHPG &&
++           zrt::pci_device_id() == 0x56a0 && !zrt::integrated() && !std::getenv("ARC_ATTN_FA_DEFS");
++  }
+diff --git a/tools/server_chat.h b/tools/server_chat.h
+--- a/tools/server_chat.h
++++ b/tools/server_chat.h
+@@ -382,12 +382,65 @@
+                   if (t < pc.to && grid.at(t) && (t - done) % mc == 0) pc.inside.push_back((int)t);
+                   s = t;
+                 }
++                // The template ends its instruction just before generation.
++                // A change near that end can resume here without reading the
++                // last whole chunk. The normal planner enforces the host cap.
++                static const int tail37=getenv("IZ37_PIPE_TAIL") ?
++                  std::clamp(atoi(getenv("IZ37_PIPE_TAIL")),0,512):0;
++                if (tail37>=32 && mc==2048 && chonk_ && !rings_ && spans.empty() &&
++                    eng_.opt.pp_size==2 && eng_.ctx==65536 && eng_.opt.slots==1 &&
++                    pc.to==upto && pc.to>=done+8192 && pc.to+64>=P.size()) {
++                  const size_t n=pc.to-done, beg=((n-1)/mc)*mc;
++                  size_t local=(n-size_t(tail37)) & ~size_t(15);
++                  if(local<beg+128)local=beg;
++                  if(local>0 && (pc.inside.empty() || int(done+local)>pc.inside.back()))
++                    pc.inside.push_back(int(done+local));
++                }
+               }
+             } else {
+               pc.to = slots_.size() > 1 ? std::min(upto, done + jit_slot_piece())
+                                         : prompt_plan::jit_to(done, upto, grid.step);
+-              if (grid.step > 0 && eng_.ckpt_inside_ok((int)(pc.to - done)))
++              static const bool tail55 = getenv("IZ55_END") && atoi(getenv("IZ55_END"))==1;
++              if (chonk_ && eng_.opt.tp_size==2 && eng_.opt.pp_size==1 &&
++                  eng_.ctx==65536 && eng_.max_chunk==2048 && eng_.opt.slots==1 &&
++                  !rings_ && spans.empty() && !lost_segment && upto>=8192 && pc.to==upto &&
++                  upto+64>=P.size() && grid.step && upto>=done && grid.step%2048==0) {
++                const size_t n55=upto-done;
++                const size_t cut55=n55>1 ? done+((n55-1)/2048)*2048 : done;
++                if (getenv("IZ55_TRACE")) {
++                  zlog::eprintf("IZ55 plan done=%zu up=%zu cut=%zu step=%zu one=%zu cap=%zu mode=%d\n",
++                                size_t(done),size_t(upto),cut55,grid.step,
++                                eng_.ckpt_one_bytes(),size_t(eng_.ckpt_cap()),int(tail55));
++                }
++                if (tail55 && cut55>done && upto-cut55<=64 && grid.at(cut55) &&
++                    eng_.ckpt_one_bytes() && eng_.ckpt_one_bytes()<=eng_.ckpt_cap()) {
++                  pc.to=cut55;
++                  if (getenv("IZ55_TRACE")) zlog::eprintf("IZ55 boundary=%zu\n",cut55);
++                }
++              }
++              if (grid.step > 0 && eng_.ckpt_inside_ok((int)(pc.to - done))) {
+                 pc.inside = prompt_plan::jit_inside(done, pc.to, (size_t)eng_.max_chunk, (size_t)eng_.prompt_seg_len());
++                // A TP segment is 8K, not one 2K chunk. With 1..64 tokens
++                // left over inside the last segment, gather the last full
++                // chunk on both ranks too. The engine's restore still
++                // requires the same token prefix and the same position on
++                // every GPU. Resuming the short tail may use the few-row
++                // kernel (not a general bitwise-equivalence guarantee).
++                if (tail55 && chonk_ && eng_.opt.tp_size==2 && eng_.opt.pp_size==1 &&
++                    eng_.ctx==65536 && eng_.max_chunk==2048 && eng_.opt.slots==1 &&
++                    !rings_ && spans.empty() && !lost_segment && upto>=8192 && pc.to==upto &&
++                    upto+64>=P.size() && upto>done+2048 && grid.step%2048==0 &&
++                    eng_.ckpt_one_bytes() && eng_.ckpt_one_bytes()<=eng_.ckpt_cap()) {
++                  const size_t seg55=(size_t)std::max(1,eng_.prompt_seg_len());
++                  const size_t off55=((upto-done-1)/2048)*2048;
++                  const size_t in55=done+off55;
++                  if (in55<upto && upto-in55<=64 && off55<seg55 &&
++                      (pc.inside.empty() || (int)in55>pc.inside.back())) {
++                    pc.inside.push_back((int)in55);
++                    if (getenv("IZ55_TRACE")) zlog::eprintf("IZ55 boundary=%zu in-piece\n",in55);
++                  }
++                }
++              }
+             }
+             const size_t to = pc.to;
+             const bool ckpt = plan_ckpts(pc);
+@@ -729,6 +782,7 @@
+                 "(ARC_DSP_SAMPLED=1: drafts anyway; said once)\n");
+     }
+     const bool spec = (eng_.has_mtp || eng_.copy_on()) && !dsp_off;
++    if (spec && eng_.opt.slots==1) eng_.iz_copy_begin(int(P.size()), !want_lp && offered.size()==0);
+     const size_t V = eng_.hp.n_vocab;
+     std::vector<int> drafts;  // drafts processed by the last verification, checked against the next sampled tokens
+     size_t acc = 0;           // how many of them matched so far
+@@ -750,7 +804,7 @@
+     // anything else reads the full row from the GPU (full_logits). Not with logprobs, nor with --slots (a batched
+     // step's rows are read whole); ARC_LOGITS_FULL=1: never. The drafts' acceptance compares tokens only (a draft is
+     // kept when it is the token drawn), so verify rows are compacted too.
+-    const bool compact = eng_.compact_ok() && !want_lp && slots_.size() <= 1;
++    const bool compact = (eng_.compact_ok() || eng_.nemo37_compact()) && !want_lp && slots_.size() <= 1;
+     std::vector<Engine::CompactRow> crows;  // (the last step's rows, compacted)
+     int crow = -1;                          // (the row of crows that is this token's; -1: `logits` holds it)
+     Sampler::SparseRow sp_row;
+@@ -1110,10 +1164,14 @@
+         st.pp_any = think_pp != 0.0f || sp.presence_penalty != 0.0f;
+         st.need = sp.temperature <= 0.0f ? 2 : sp.top_k > 0 ? (uint32_t)sp.top_k + 1 : sp.top_k == 0 ? 257 : 0;
+         st.dmax = st.need ? 64.0f : 40.0f * sp.temperature;
++        // Greedy needs the best untouched score plus touched scores. Avoid
++        // the histogram scan. sample_sparse still proves it or pulls the row.
++        if (sp.temperature<=0.0f && eng_.nemo37_compact()==2) { st.need=0; st.dmax=1.0f; }
+       }
+       crows.clear();
+       crow = -1;
+       gen_step(lock, st, my_slot);
++      if (spec && eng_.opt.slots==1 && eng_.iz_cp.mode) dg_drafted = !st.drafts.empty();
+       n_batched += st.batched ? 1 : 0;
+       dg_have = spec && !st.batched && gen_active_ <= 1;  // (alone: a step batched with or waiting for other requests is not measured)
+       cached_.push_back(t);
+@@ -1138,12 +1196,13 @@
+       std::string why;
+       for (const auto& [w, n] : full_why) why += (why.empty() ? " (" : ", ") + w + ": " + std::to_string(n);
+       if (!why.empty()) why += ")";
+-      if (zrt::launch_stats)
++      if (zrt::launch_stats || (eng_.nemo37_compact() && getenv("IZ37_TIMING")))
+         LOG_INF("[%s] logits: sparse %ld / full %ld%s\n", id.c_str(), n_sparse, n_fullrow, why.c_str());
+       else
+         LOG_DBG("[%s] logits: sparse %ld / full %ld%s\n", id.c_str(), n_sparse, n_fullrow, why.c_str());
+     }
+-    if (!drafts.empty()) eng_.verify_done((int)acc);  // the loop ended before all drafts were decided
++    if (!drafts.empty()) eng_.verify_done((int)acc);
++    if (spec && eng_.opt.slots==1) eng_.iz_copy_summary();  // the loop ended before all drafts were decided
+     const double gen_ms = ms_since(t_gen);
+     if (finish == "cancelled") {
+       zlog::eprintf("[%s] cancelled by the client after %zu generated tokens (%.1f s) | prompt %zu tok (cached %zu) %.1f s\n",
