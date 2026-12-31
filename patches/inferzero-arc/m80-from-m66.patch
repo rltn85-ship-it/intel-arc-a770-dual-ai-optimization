@@ -1,0 +1,839 @@
+--- a/zero/mgpu/engine_tp.h
++++ b/zero/mgpu/engine_tp.h
+@@ -325,11 +325,11 @@
+ // (direct sums: before this GPU's kernels read half h of its inbox, which other GPUs' copy engines wrote over PCIe,
+ //  a memory-ranges barrier on its list so no line of an earlier sum's values is read from its caches; the host learnt
+ //  the copies were done, the GPU itself did not. Skipped when the loader lacks the call)
+-inline void tp_inbox_fence(const TpComm& c, int r, int h) {
++inline void tp_inbox_fence(const TpComm& c, int r, int h, size_t offset = 0, size_t bytes = 0) {
+   if (!zeCommandListAppendMemoryRangesBarrier) return;
+-  const size_t sz = c.half_b;
+-  const void* p = c.inbox[r] + (size_t)h * c.half_b;
+-  ZE_CHECK(zeCommandListAppendMemoryRangesBarrier(zrt::imm(), 1, &sz, &p, nullptr, 0, nullptr));
++  const size_t size = bytes ? bytes : c.half_b;
++  const void* address = c.inbox[r] + (size_t)h * c.half_b + offset;
++  ZE_CHECK(zeCommandListAppendMemoryRangesBarrier(zrt::imm(), 1, &size, &address, nullptr, 0, nullptr));
+ }
+ 
+ // From this many rows (prompt chunks) the f16 reduce-scatter; fewer (a generated token, drafts) keep the one-step f32
+@@ -362,8 +362,21 @@
+     return (bits&16) && bits!=26 && bits!=30 ? 0 : bits;
+   }();
+   if (!bits || tokens<1 || tokens>8 || !iz52_model() || hp.one_mixer || hp.n_embd_exp<=0 ||
+-      hp.n_embd_exp>hp.n_embd || !tp_ || tp_->n!=2 || tp_->p2p || tp_rs_rows(rows,2)) return 0;
+-  return bits;
++      hp.n_embd_exp>hp.n_embd || !tp_ || tp_->n!=2 || tp_rs_rows(rows,2)) return 0;
++  if (!tp_->p2p || tp_->p2p_prompt_only) return bits;
++  // The peer path uses the existing local combine, with either both inbox
++  // copies or a single peer copy plus a read from the local partial.
++  static const int compact = [] {
++    const char* v = std::getenv("IZ77_TP_COMPACT");
++    return v ? std::clamp(std::atoi(v), 0, 2) : 0;
++  }();
++  if (!compact || hp.n_embd_exp != 768) return 0;
++  static const bool fused = [] {
++    const char* mode = std::getenv("IZ79_PEER_EMIT");
++    return mode && std::string(mode) == "1";
++  }();
++  if (fused && compact == 2 && bits == 30 && !tp_->devsync) return 30;
++  return compact == 1 ? 8 : 12;
+ }
+ inline void Engine::tp_reduce_at(int rows, const TpSum& a) {
+   TpComm& c = *tp_;
+@@ -389,8 +402,10 @@
+     }
+   }
+   const size_t whole53=(size_t)rows*E;
+-  if (a.mode53 && (a.bg || c.p2p || c.n!=2 || a.valid53<1 || (size_t)a.valid53>whole53 ||
+-                   tp_rs_rows(rows,2) || a.x!=lat_ || a.part!=tp_part_))
++  const bool direct53 = a.mode53 && c.p2p && !c.p2p_prompt_only;
++  if (a.mode53 && (a.bg || c.n!=2 || a.valid53<1 || (size_t)a.valid53>whole53 ||
++                   tp_rs_rows(rows,2) || a.x!=lat_ || a.part!=tp_part_ ||
++                   (direct53 && a.mode53!=8 && a.mode53!=12 && a.mode53!=30)))
+     throw std::runtime_error("IZ53 invalid reduction");
+   const size_t n = (a.mode53 & 8) ? size_t(a.valid53) : whole53;
+   if (n > c.slot_floats) throw std::runtime_error("tensor parallel: more rows than the shared buffer holds");
+@@ -401,13 +416,48 @@
+   const int h = c.half[r];
+   // (direct: the part to every GPU's inbox, its own included, packed; a part too large for a half, which only
+   //  ARC_TP_SUM=f32 makes, goes through host memory as before; every GPU decides alike, from the same rows)
+-  const bool p2p = c.p2p && !c.p2p_prompt_only && !a.bg && (size_t)c.n * n * 4 <= c.half_b;
++  static const size_t min_packet = [] {
++    const char* v = std::getenv("IZ77_TP_MIN_BYTES");
++    return v && std::string(v) == "6144" ? size_t(6144) : size_t(0);
++  }();
++  const size_t copy_bytes = direct53 ? std::min(whole53 * 4, std::max(n * 4, min_packet)) : n * 4;
++  const bool p2p = c.p2p && !c.p2p_prompt_only && !a.bg && (size_t)c.n * copy_bytes <= c.half_b;
++  if (direct53 && (!p2p || copy_bytes > a.part->size || n % 768 != 0 || n / 768 > 8))
++    throw std::runtime_error("IZ77 invalid peer packet");
+   cl_ulong off = (cl_ulong)h * c.n * c.slot_floats, stride = c.slot_floats;
+   if (p2p) {
+     off = (cl_ulong)(h * c.half_b / 4);
+-    stride = n;
+-    for (int k = 0; k < c.n; ++k)
+-      ZE_CHECK(zeCommandListAppendMemoryCopy(zrt::imm(), c.inbox[k] + (off + (size_t)r * stride) * 4, a.part->ptr, n * 4, nullptr, 0, nullptr));
++    stride = copy_bytes / 4;
++    if (direct53) {
++      // A padded packet is a benchmark option. Keep its extra lanes defined.
++      if (copy_bytes > n * 4) {
++        const uint32_t zero = 0;
++        ZE_CHECK(zeCommandListAppendMemoryFill(zrt::imm(), (char*)a.part->ptr + n * 4, &zero, 4,
++                                             copy_bytes - n * 4, nullptr, 0, nullptr));
++      }
++      // Report each tested shape once. The sizes exclude transport headers.
++      static std::once_flag seen[8];
++      std::call_once(seen[n / 768 - 1], [&] {
++        zlog::eprintf("IZ77 peer packet tokens=%zu valid=%zu wire=%zu full=%zu local_copy=%d\n",
++                      n / 768, n * 4, copy_bytes, whole53 * 4, (a.mode53 & 4) ? 0 : 1);
++      });
++    }
++    if (direct53 && a.mode53 == 30) {
++      if (copy_bytes != n * 4 || !c.inbox[r ^ 1]) throw std::runtime_error("invalid fused peer slot");
++      if (!tp_peer79_) {
++        tp_peer79_ = zrt::wrap(c.inbox[r ^ 1], 2 * c.half_b);
++        mems_.push_back(tp_peer79_);
++        zlog::eprintf("IZ79 fused peer rank=%d target=%d\n", r, r ^ 1);
++      }
++      // Write the FP32 sum into both the local partial and the remote slot.
++      const cl_ulong destination = off + stride * r;
++      set_args(k_tp_emit53_, 0, tp_peer79_, destination, a.part, my_, minv_, hp.n_embd_exp, hp.n_expert_used, 1);
++      size_t grid[2] = {768, n / 768}, group[2] = {256, 1};
++      run("tp_emit53", k_tp_emit53_, 2, grid, group);
++    } else for (int k = 0; k < c.n; ++k) {
++      if (direct53 && (a.mode53 & 4) && k == r) continue;
++      ZE_CHECK(zeCommandListAppendMemoryCopy(zrt::imm(), c.inbox[k] + (off + (size_t)r * stride) * 4, a.part->ptr, copy_bytes, nullptr, 0, nullptr));
++    }
+   } else if (a.mode53 & 16) {
+     const int width=hp.n_embd_exp;
+     if (width!=768 || n%width || n==0 || n/width>8 || c.n!=2 || a.bg || !tp_host_)
+@@ -453,10 +503,22 @@
+   }
+   ++c.reduces[r];
+   int nn = (int)n, np = c.n;
+-  if (p2p) tp_inbox_fence(c, r, h);
++  if (p2p) {
++    static const bool peer_fence = [] {
++      const char* value = std::getenv("IZ78_TP_PEER_FENCE");
++      return value && std::string(value) == "1";
++    }();
++    if (peer_fence && direct53 && (a.mode53 == 12 || a.mode53 == 30) && !c.devsync) {
++      // Only the peer wrote this inbox half. The local partial is read in place.
++      const int peer_rank = r ^ 1;
++      tp_inbox_fence(c, r, h, size_t(peer_rank) * copy_bytes, copy_bytes);
++    } else {
++      tp_inbox_fence(c, r, h);
++    }
++  }
+   if (a.mode53) {
+     const int self=(a.mode53 & 4) ? r : -1;
+-    set_args(k_tp_set53_,0,a.x,tp_host_,off,nn,stride,a.part,self);
++    set_args(k_tp_set53_,0,a.x,direct53 ? tp_in_ : tp_host_,off,nn,stride,a.part,self);
+     tp_run(a,"tp_set53",k_tp_set53_,(n+255)/256*256,256);
+   } else {
+     set_args(ks.add, 0, a.x, p2p ? tp_in_ : tp_host_, off, nn, np, stride);
+@@ -1619,6 +1681,39 @@
+         try {
+           for (int q = 0; q < n; ++q)
+             run_on({q}, [&](int r) {
++              if (getenv("IZ80_PROBE") && tb == (size_t(16)<<20)) {
++                auto list = zrt::imm();
++                auto* host = reinterpret_cast<unsigned char*>(comm_.host);
++                for (size_t i=0; i<tb; ++i) host[i] = (unsigned char)(i*37+(i>>12)*17+(i>>20)+r);
++                ZE_CHECK(zeCommandListAppendMemoryCopy(list,tmp[r],host,tb,nullptr,0,nullptr));
++                zrt::sync();
++                std::vector<unsigned char> dest(tb);
++                for (int pass=0; pass<2; ++pass) {
++                  for (int step=0; step<5; ++step) {
++                    const int mode=pass ? 4-step : step;
++                    const size_t chunk = mode==0 ? tb : size_t(1)<<20;
++                    double times[7];
++                    for (int rep=-1; rep<7; ++rep) {
++                      const auto begin=std::chrono::steady_clock::now();
++                      for (size_t i=0; i<tb; i+=chunk) {
++                        const size_t src = mode==4 ? 0 : i;
++                        const size_t dst = mode==2 || mode==3 ? 0 : i;
++                        ZE_CHECK(zeCommandListAppendMemoryCopy(list,host+dst,tmp[r]+src,chunk,nullptr,0,nullptr));
++                        zrt::sync();
++                        if (mode!=2) memcpy(dest.data()+i,host+dst,chunk);
++                      }
++                      if (rep>=0) times[rep]=std::chrono::duration<double>(std::chrono::steady_clock::now()-begin).count();
++                    }
++                    for (size_t i=0; i<(mode==2 ? chunk : tb); ++i) {
++                      size_t j=mode==4 ? i%chunk : mode==2 ? tb-chunk+i : i;
++                      if ((mode==2 ? host[i] : dest[i]) != (unsigned char)(j*37+(j>>12)*17+(j>>20)+r))
++                        throw std::runtime_error("IZ81 mismatch");
++                    }
++                    std::sort(times,times+7);
++                    zlog::eprintf("IZ81 verified %d %d %d %.3f\n",r,pass,mode,tb/times[3]/1e9);
++                  }
++                }
++              }
+               d2h[r] = link_gbps(comm_.host, tmp[r], tb, "to host memory");
+               h2d[r] = link_gbps(tmp[r], comm_.host, tb, "from host memory");
+               for (int k = 0; k < n && peer; ++k)
+--- a/zero/clrt.h
++++ b/zero/clrt.h
+@@ -2027,9 +2027,20 @@
+   const zrt::WhyDefault why("read");
+   const std::lock_guard<std::mutex> lk(zrt::D().stage_mu);
+   char* s = zrt::staging(n);
+-  ZE_CHECK(zeCommandListAppendMemoryCopy(zrt::imm(), s, b->ptr + off, n, nullptr, 0, nullptr));
+-  zrt::sync();
+-  memcpy(host, s, n);
++  static const bool reuse_stage = getenv("IZ81_STAGE") && std::string(getenv("IZ81_STAGE"))=="1";
++  constexpr size_t tile = 1u << 20;
++  if (reuse_stage && n > tile) {
++    for (size_t pos=0; pos<n; pos+=tile) {
++      const size_t bytes=std::min(tile,n-pos);
++      ZE_CHECK(zeCommandListAppendMemoryCopy(zrt::imm(),s,b->ptr+off+pos,bytes,nullptr,0,nullptr));
++      zrt::sync();
++      memcpy(static_cast<char*>(host)+pos,s,bytes);
++    }
++  } else {
++    ZE_CHECK(zeCommandListAppendMemoryCopy(zrt::imm(), s, b->ptr + off, n, nullptr, 0, nullptr));
++    zrt::sync();
++    memcpy(host, s, n);
++  }
+   return CL_SUCCESS;
+ }
+ namespace zrt {
+--- a/zero/mgpu/engine_tp_shard.h
++++ b/zero/mgpu/engine_tp_shard.h
+@@ -188,6 +188,7 @@
+   cl_mem tp_flag_ = nullptr;  // (the shared out-of-f16-range flags as this GPU's kernel argument)
+   cl_mem tp_ab_ = nullptr;  // (a split model's padded alpha / beta rows, see gdn_ab)
+   cl_mem tp_host_ = nullptr;  // (the shared host memory as this GPU's kernel argument)
++  cl_mem tp_peer79_ = nullptr;
+   cl_mem tp_in_ = nullptr;    // (this GPU's inbox for direct GPU-to-GPU sums, TpComm::p2p)
+   // (ARC_TP_EVSUM: this shard's last sum met on the GPUs, no host barrier since: any other sum first waits for this
+   //  GPU and meets the others at a barrier, so it starts as without the switch; tp_reduce_at)
+--- a/zero/engine_drafters.h
++++ b/zero/engine_drafters.h
+@@ -273,6 +273,10 @@
+     std::string ext = fs::path(path).extension().string();
+     for (char& c : ext) c = (char)std::tolower((unsigned char)c);
+     const int nl = ext == ".gguf" ? load_dflash_gguf(path) : load_dflash_st(path);
++    if (hp.hc_lin && (hp.hc_n != 3 || hp.n_layer != 40 || hp.n_embd != 3072 || hp.n_vocab != 262144 ||
++                      nl != 5 || dfl_B_ != 16 || dfl_nh_ != 24 || dfl_nkv_ != 8 || dfl_mask_ != 999 ||
++                      dfl_tl_ != std::vector<int>{4,12,20,28,36}))
++      throw std::runtime_error("DB97: incompatible NemoChonk DBlaze-V2 target");
+     has_mtp = dfl_ = true;
+     if (opt.tp_rank > 0) {
+       zlog::eprintf("DFlash2 drafter: GPU %d runs the head over its vocabulary rows (the drafter on GPU 0)\n",
+@@ -586,7 +590,13 @@
+     dfl_rows_lo_ = std::min(dfl_rows_lo_, v * max_chunk + r);
+     dfl_rows_hi_ = std::max(dfl_rows_hi_, v * max_chunk + r + T);
+     const int a32 = act32_for(false), E = hp.n_embd;
+-    if (hp.hc && !mixed) hc_mean(T);
++    // DBlaze-V2 is conditioned on the mean of the three raw residual
++    // streams per row. The attention readout uses different coefficients.
++    if ((hp.hc || hp.hc_lin) && !mixed) hc_mean(T);
++    if (hp.hc_lin && !db97_seen_[li]) {
++      db97_seen_[li] = true;
++      zlog::eprintf("DB97 capture il=%d rank=%d streams=%d rows=%d\n", il, opt.tp_rank, hp.hc_n, T);
++    }
+     // (the mixed rows: the next block reads the mixer's int8 rows in aq_ after this, and from 9 rows the mixer leaves
+     //  them in its own form (the mean's fused quantization), not quant_rows': this capture's rows go to hc_gate_, free
+     //  until the next PLE block or mixer, as the mixer's own residual rows do. Before 2026-12-22 they went over aq_,
+@@ -606,7 +616,7 @@
+         aq_ = hc_gate_, asc_ = from(hc_gate_, os), absum_ = from(hc_gate_, ob);
+       }
+     }
+-    quant_rows(hp.hc ? hco_ : x_, E, Mp, T, a32);
++    quant_rows(hp.streams() ? hco_ : x_, E, Mp, T, a32);
+     linear("dfl_fc", dfl_fc_[li], Mp, from(dfl_acc_[v], (size_t)r * E * 4), E, 0, li > 0 ? 1 : 0, a32);
+   }
+   // the context K / V of rows r0 .. r0 + n of accumulator v (positions p0 ..) into every drafter layer's ring
+@@ -1025,6 +1035,8 @@
+         if ((int)jc[t].size() > K) jc[t].resize(K);
+       }
+       const std::vector<int> d = dfl_select(tok, nh, jc, jm.data(), jz.data());
++      if(s99_.width>=2) collect99(tok,jc,d,jm,jz);
++      if(probe98_) db98_save(tok,jc,d);
+       res[0] = (float)d.size();
+       for (size_t i = 0; i < d.size(); ++i) res[1 + i] = (float)d[i];  // (ids below 2^24: exact as floats)
+     }
+@@ -1387,8 +1399,308 @@
+            copy_on() && std::getenv("IZ_NEMO_COPY") ? plan : 0;
+   }
+   NemoCopyPlan iz_cp;
++  // M77: passively check proposals against future, unmodified target draws.
++  // The queue and head representations exist only in this process. No text or
++  // IDs are logged. Modes 1/2 are measurements and are never used for timing.
++  struct DB98Frame {
++    int offset=0, prev=-1;
++    bool prefix=true, possible=true, two=true;
++    std::vector<std::vector<std::pair<float,int>>> raw;
++    std::vector<float> projection;
++    std::vector<int> out;
++  };
++  std::vector<DB98Frame> look98_;
++  int counts98_[2][2][7][15]={};
++  int frames98_=0;
++  bool probe98_=false;
++  static int watch98() {
++    static const int x=getenv("IZ98_OBSERVE") ? atoi(getenv("IZ98_OBSERVE")) : 0;
++    return x;
++  }
++  void db98_save(int seed, const std::vector<std::vector<std::pair<float,int>>>& cand,const std::vector<int>& chosen) {
++    if (!probe98_ || opt.tp_rank || cand.empty() || cand.size()>7 || dfl_rank_!=256) return;
++    DB98Frame f;
++    f.prev=seed; f.raw=cand; f.out=chosen;
++    f.projection.assign(dfl_hph_.begin(),dfl_hph_.begin()+cand.size()*dfl_rank_);
++    look98_.push_back(std::move(f)); ++frames98_;
++  }
++  void db98_observe(int target,bool hidden,bool special) {
++    if (!probe98_ || opt.tp_rank || target<0 || target>=hp.n_vocab) return;
++    for (auto& f:look98_) {
++      const int t=f.offset;
++      const auto& row=f.raw[t];
++      int raw=99,re=99;
++      float ph[256],sv[256];
++      dfl_cb_row(false,f.prev,ph);
++      for(int k=0;k<256;++k)ph[k]*=f.projection[256*t+k];
++      double scores[16]; int i=0;
++      int haveko=0;
++      for(const auto& [v,c]:row) {
++        double z=v;
++        dfl_cb_row(true,c,sv);
++        for(int k=0;k<256;++k) z+=ph[k]*sv[k];
++        haveko |= db97_ko_[c];
++        if(c==target)raw=i+1;
++        scores[i++]=z;
++      }
++      if(raw!=99) {
++        re=1;
++        for(int k=0;k<i;++k)re+=scores[k]>scores[raw-1] || (scores[k]==scores[raw-1] && k<raw-1);
++      }
++      bool sent=t<(int)f.out.size(), right=sent && f.out[t]==target;
++      bool reach=f.prefix;
++      f.prefix&=right; f.possible&=raw<=16; f.two&=re<=2;
++      if(!special) {
++        int* a=counts98_[hidden?1:0][db97_ko_[target]?1:0][t];
++        a[0]++; a[1]+=raw==1; a[2]+=raw<=4; a[3]+=raw<=16;
++        a[4]+=re==1; a[5]+=re<=2; a[6]+=re<=4; a[7]+=haveko;
++        a[8]+=sent; a[9]+=right; a[10]+=f.prefix; a[11]+=f.possible;
++        a[12]+=reach&&!sent&&re==1; a[13]+=reach; a[14]+=f.two;
++      }
++      f.prev=target; ++f.offset;
++    }
++    look98_.erase(std::remove_if(look98_.begin(),look98_.end(),[](const DB98Frame& f) {
++      return f.offset>=(int)f.raw.size();
++    }),look98_.end());
++  }
++  void db98_print() const {
++    if(!probe98_ || opt.tp_rank) return;
++    zlog::eprintf("DB98 begin frames=%d mode=%d\n",frames98_,watch98());
++    for(int h=0;h<2;++h)for(int ko=0;ko<2;++ko)for(int t=0;t<7;++t) {
++      const int* a=counts98_[h][ko][t];
++      if(a[0]) zlog::eprintf("DB98 row %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n",
++           h,ko,t+1,a[0],a[1],a[2],a[3],a[4],a[5],a[6],a[7],a[8],a[9],a[10],a[11],a[12],a[13],a[14]);
++    }
++    zlog::eprintf("DB98 end\n");
++  }
++
++  // Separate TP experiment. Reuse a sibling only after the target has picked it.
++  // The two ranks still process exactly the same linear verification call.
++  // No rejected KV or recurrent state is used for an alternative prefix.
++  struct Alternative99 {
++    using Row=std::vector<std::pair<float,int>>;
++    int seed=0, base=-1, hit=-1;
++    std::vector<Row> raw;
++    std::vector<float> proj, mx;
++    std::vector<double> z;
++    std::vector<int> chosen;
++  };
++  Alternative99 f99_;
++  struct State99 {
++    int width=0, cp=0, gate=0, prompt=0, src=0, nbase=0, checked=0, next=0, used=0, proposed=0, accepted=0, skipped=0, copied=0;
++    int fails=0, pause=0, dhits=0, dtot=0;
++    NemoCopyPlan plan;
++  } s99_;
++#include "nemo_auto101.h"
++  // Match the original Copy verification math for chat, explanation
++  // and protected requests. Keep the measured DBlaze verifier for code,
++  // extraction and English. Both tensor ranks get the same choice once.
++  bool native101_=false;
++  void pair101() {
++    const auto k=auto101_.kind;
++    const bool native=k==Auto101::Chat || k==Auto101::Explain || k==Auto101::Protected;
++    TpMirror share101(tp_front_!=nullptr, this,
++      [native](Engine& e){e.native101_=native;}, TpMirror::kNone,0);
++    native101_=native;
++  }
++  // Time complete host calls in the single-slot lab path without extra GPU fences.
++  // "work" ends after the target call and optional compact readback.
++  struct Timed100 {
++    int n=0, rows=0, acc=0, finished=0, rejected=0;
++    double prep=0, work=0, settle=0, restore=0;
++  } tm100_[4] = {};
++  int src100_=0, n100_=0;
++  using Wall100=std::chrono::steady_clock;
++  void record100(Wall100::time_point a,Wall100::time_point b,int n) {
++    if(!s99_.width)return;
++    auto c=Wall100::now();
++    const int x=n ? s99_.src : 0;
++    auto& t=tm100_[x];++t.n;t.rows+=1+n;
++    t.prep+=std::chrono::duration<double,std::milli>(b-a).count();
++    t.work+=std::chrono::duration<double,std::milli>(c-b).count();
++    src100_=x; n100_=n;
++    if(auto101_.on) {
++      auto101_.prepwork=std::chrono::duration<double,std::milli>(c-a).count();
++      if(!n && !s99_.src)auto101_.observe(0,auto101_.prepwork,0);
++    }
++  }
++  void resolve100(int acc) {
++    if(!s99_.width){verify_done(acc);return;}
++    const int x=src100_, max=n100_;
++    const auto a=Wall100::now();
++    verify_done(acc);
++    const double dt=std::chrono::duration<double,std::milli>(Wall100::now()-a).count();
++    auto& t=tm100_[x];t.settle+=dt;t.acc+=acc;++t.finished;
++    if(auto101_.on)auto101_.observe(x,auto101_.prepwork+dt,acc);
++    if(acc<max){t.restore+=dt;++t.rejected;}
++    src100_=n100_=0;
++  }
++  void print100() const {
++    if(opt.tp_rank || !s99_.width)return;
++    for(int i=0;i<4;++i) {
++      const auto& t=tm100_[i];
++      zlog::eprintf("DB100 src=%d n=%d rows=%d finished=%d acc=%d rejected=%d prep_ms=%.4f work_ms=%.4f settle_ms=%.4f rejected_ms=%.4f\n",i,t.n,t.rows,t.finished,t.acc,t.rejected,t.prep,t.work,t.settle,t.restore);
++    }
++  }
++
++  void begin99(int n,bool plain) {
++    src100_=n100_=0;
++    for(auto& t:tm100_) t=Timed100{};
++    f99_=Alternative99{};
++    s99_=State99{};
++    auto101_=Auto101{};
++    if (!hp.hc_lin || !dfl_ || mtp_block_ || opt.tp_rank || !tp_on() || opt.tp_size!=2 || opt.slots!=1 ||
++        dfl_topk_!=16 || dfl_rank_!=256 || db97_ko_.size()!=262144 || watch98() || copy_on()) return;
++    auto var=[](const char* k) { return getenv(k)?atoi(getenv(k)):0; };
++    s99_.width=std::clamp(var("IZ99_WIDTH"),0,5);
++    s99_.cp=var("IZ99_COPY"); s99_.gate=var("IZ99_GATE");
++    s99_.prompt=n;
++    if (s99_.cp) {
++      s99_.plan.mode=7;
++      s99_.plan.trim=var("IZ_NEMO_TRIM");
++      s99_.plan.select51(n,plain);
++    }
++  }
++  void collect99(int seed,const std::vector<Alternative99::Row>& cand,const std::vector<int>& chosen,
++                 const std::vector<float>& mx,const std::vector<double>& z) {
++    // The base seed is at pos. After accepting h tokens the next input
++    // is at pos + 1 + h, and must be one of the proposed siblings.
++    if (s99_.width<2 || cand.size()>7 || cand.size()<2 || chosen.empty()) return;
++    auto& f=f99_; f.base=pos; f.seed=seed; f.hit=-1;
++    f.raw=cand; f.chosen=chosen; f.mx=mx; f.z=z;
++    f.proj.assign(dfl_hph_.begin(),dfl_hph_.begin()+cand.size()*256);
++  }
++  void settle99(int n) {
++    if (s99_.src==1) {
++      s99_.dhits+=n; ++s99_.dtot;
++      if (s99_.width>=2 && f99_.base>=0) f99_.hit=n;
++      if (s99_.gate>=2) {
++        s99_.fails=n==0?s99_.fails+1:0;
++        if(s99_.fails>=2) { if(auto101_.on)++auto101_.pauses; s99_.pause=16; s99_.fails=0; }
++      }
++    }
++    if (s99_.src==2) s99_.accepted+=n;
++    if (s99_.src==3) s99_.plan.settle(n);
++    s99_.src=0;
++  }
++  std::vector<int> branch99(int tok,int cap) {
++    auto& f=f99_;
++    const int j=f.hit;
++    f.hit=-1;
++    if(j<0 || j>=(int)f.chosen.size() || f.base+j+1!=pos || j+1>=(int)f.raw.size() ||
++       tok==f.chosen[j] || cap<1) return {};
++    ++s99_.checked;
++    const int last=j==0?f.seed:f.chosen[j-1];
++    auto ranked=[&](int k,int prev){
++      float ph[256],sv[256]; dfl_cb_row(false,prev,ph);
++      for(int r=0;r<256;++r) ph[r]*=f.proj[k*256+r];
++      std::vector<std::pair<double,int>> scores;
++      for(const auto& [v,c]:f.raw[k]) {
++        dfl_cb_row(true,c,sv); double sc=v;
++        for(int r=0;r<256;++r) sc+=ph[r]*sv[r];
++        scores.emplace_back(sc,c);
++      }
++      std::stable_sort(scores.begin(),scores.end(),[](const auto& a,const auto& b){return a.first>b.first;});
++      return scores;
++    };
++    const auto siblings=ranked(j,last);
++    int pick=0;
++    while(pick<(int)siblings.size() && siblings[pick].second!=tok)++pick;
++    if(pick==0 || pick>=s99_.width || pick>=(int)siblings.size())return {};
++    ++s99_.next;
++    int prior=tok;
++    std::vector<int> out;
++    double p=1;
++    const double cut=getenv("IZ99_CUT")?atof(getenv("IZ99_CUT")):0.3;
++    for(int k=j+1;k<(int)f.raw.size() && (int)out.size()<cap;++k) {
++      const auto alt=ranked(k,prior);
++      if(alt.empty())break;
++      int c=alt[0].second;
++      auto it=std::find_if(f.raw[k].begin(),f.raw[k].end(),[&](const auto& x){return x.second==c;});
++      if(it==f.raw[k].end() || !(f.z[k]>0))break;
++      p*=std::exp((double)it->first-f.mx[k])/f.z[k];
++      if(p<cut)break;
++      prior=c;out.push_back(c);
++    }
++    return out;
++  }
++  std::vector<int> route99(int tok,int cap,const std::vector<int>* hist) {
++    auto& s=s99_;
++    if ((!s.width && !s.cp && !s.gate) || !hist || !dfl_ || !hp.hc_lin || opt.slots!=1)
++      return mtp_draft(tok,cap,hist);
++    cap=std::min({cap,7,ctx-pos-1});
++    if(cap<=0)return {};
++    // This function runs on the scheduler side, before starting a mirrored
++    // draft on either device. Never gate a TP collective inside a single rank.
++    s.src=0; copy_used_=false; dfl_used_=false;
++    if(s.cp) {
++      auto d=s.plan.next(*hist,tok,cap);
++      if(!d.empty()) {
++        f99_.hit=-1; copy_used_=true; s.src=3; ++s.copied;return d;
++      }
++    }
++    if(auto101_.on) {
++      auto& a=auto101_;
++      if(!a.want() || a.budget>0) {
++        if(a.budget>0 && --a.budget==0)++a.fallbacks;
++        ++a.skipped; f99_.hit=-1; ++s.skipped; return {};
++      }
++    }
++    if(s.gate) {
++      auto kh=[&](int id){return id>=0 && id<(int)db97_ko_.size() && db97_ko_[id];};
++      bool block=kh(tok) || s.pause>0;
++      if(s.pause>0)--s.pause;
++      const int n=(int)hist->size();
++      for(int a=std::max(n-12,s.prompt);a<n && !block;++a)block=kh((*hist)[a]);
++      if(s.gate==3 && n-s.prompt<10)block=true;
++      if(s.gate==4)block=true;
++      if(block) {
++        if(auto101_.on && kh(tok))++auto101_.blocks;
++        f99_.hit=-1; ++s.skipped; return {};
++      }
++    }
++    if(auto101_.on){ if(auto101_.fenced) ++auto101_.in_fence; else ++auto101_.outside; }
++    if(s.width>1) {
++      auto d=branch99(tok,cap);
++      if(!d.empty()) {
++        s.src=2; ++s.used; s.proposed+=(int)d.size();
++        dfl_used_=true;return d;
++      }
++    }
++    f99_.hit=-1; f99_.base=-1; s.src=1; ++s.nbase;
++    return mtp_draft(tok,cap,hist);
++  }
++  void print99() const {
++    const auto& s=s99_;
++    if(opt.tp_rank || (!s.width&&!s.cp&&!s.gate))return;
++    zlog::eprintf("DB99 w=%d copy=%d gate=%d base=%d checked=%d next=%d used=%d proposed=%d accepted=%d skipped=%d copied=%d mainacc=%d\n",
++       s.width,s.cp,s.gate,s.nbase,s.checked,s.next,s.used,s.proposed,s.accepted,s.skipped,s.copied,s.dhits);
++  }
++
++  bool db97_seen_[5] = {};
++  // Per-request audit, no token IDs or text leave the process. Categories
++  // are Copy (0) and external block drafter (1). Only the lead rank counts.
++  std::vector<unsigned char> db97_ko_;
++  int db97_stat_[2][6] = {};
++  void db97_begin() {
++    if (opt.tp_rank != 0 || !hp.hc_lin || hp.n_vocab != 262144) return;
++    for (auto& row : db97_stat_) for (int& n : row) n=0;
++    const char* path = getenv("IZ97_KO_MASK");
++    if (!path || !db97_ko_.empty()) return;
++    std::ifstream m(path, std::ios::binary);
++    db97_ko_.resize(hp.n_vocab);
++    if (!m.read((char*)db97_ko_.data(), hp.n_vocab) || m.peek()!=std::char_traits<char>::eof() ||
++        std::count(db97_ko_.begin(),db97_ko_.end(),1)!=4421)
++      throw std::runtime_error("DB97: invalid Hangul audit mask");
++  }
+   void iz_copy_begin(int full_prompt=0, bool plain=false) {
+     if (opt.slots!=1) return;
++    db97_begin();
++    begin99(full_prompt,plain);
++    look98_.clear();
++    probe98_=watch98() && !opt.tp_rank && hp.hc_lin && dfl_ && dfl_topk_==16 && dfl_rank_==256 && opt.tp_size==2
++             && opt.slots==1 && db97_ko_.size()==262144;
++    if(probe98_) { std::memset(counts98_,0,sizeof(counts98_)); frames98_=0; }
+     const int tpplan=iz52_plan();
+     // Mirrored variant for comparison. In proposal-only mode shard 1 never
+     // needs a candidate history. The full verify and settle still run on both.
+@@ -1404,6 +1716,15 @@
+     }
+   }
+   void iz_copy_summary() const {
++    db98_print();
++    print99();
++    print100();
++    auto101_.report();
++    if (opt.tp_rank==0 && !db97_ko_.empty()) for(int i=0;i<2;i++) {
++      const int* v=db97_stat_[i];
++      zlog::eprintf("DB97 stat source=%d calls=%d proposed=%d accepted=%d ko=%d ko_accepted=%d first=%d\n",
++                    i,v[0],v[1],v[2],v[3],v[4],v[5]);
++    }
+     if (opt.tp_size==2 && getenv("IZ51_TRACE"))
+       zlog::eprintf("IZ52 active=%d plan=%d rank=%d copy=%d heads=%d\n",
+                     int(iz52_model()),iz52_plan(),opt.tp_rank,iz_cp.mode,hp.n_head);
+@@ -1595,6 +1916,15 @@
+     vrows_ = false;
+     const int nd = (int)last_drafts_.size();
+     accepted = std::clamp(accepted, 0, nd);
++    if (opt.tp_rank==0 && !db97_ko_.empty() && (copy_used_ || dfl_used_)) {
++      int* v=db97_stat_[copy_used_ ? 0 : 1];
++      ++v[0]; v[1]+=nd; v[2]+=accepted; v[5]+=accepted>0;
++      for (int j=0;j<nd;j++) {
++        const int t=last_drafts_[j];
++        if (t>=0 && t<(int)db97_ko_.size() && db97_ko_[t]) { ++v[3]; v[4]+=j<accepted; }
++      }
++    }
++    if (!opt.tp_rank && s99_.src) settle99(accepted);
+     if (iz_cp.mode && iz_cp.pending) iz_cp.settle(accepted);
+     for (auto& L : layers_) {
+         if (!hp.recurrent(L.il)) continue;
+--- a/zero/engine_streams.h
++++ b/zero/engine_streams.h
+@@ -44,7 +44,14 @@
+     // reduction as the tuned one-token path, once per valid row, not once
+     // per output block. Leave normal prompt remainders and other models alone.
+     static const bool verify_rows = getenv("IZ_NEMO_VROW") && atoi(getenv("IZ_NEMO_VROW")) == 1;
+-    const bool verifying = verify_rows && (opt.pp_size==2 || iz52(2)) && sm==1 && spec_ && copy_on() && !has_mtp && T>=2 && T<=8;
++    // M78. A resident sidecar previously disabled the native Copy row
++    // reduction even when no external candidates were used. Match the
++    // native reduction on both ranks for Copy requests. Exclude prompt rows.
++    static const bool auto_rows = getenv("IZ101_AUTO") && atoi(getenv("IZ101_AUTO"))==1 &&
++                                  getenv("IZ99_COPY") && atoi(getenv("IZ99_COPY"))==1;
++    const bool verifying = verify_rows && sm==1 && spec_ && T>=2 && T<=8 &&
++          (((opt.pp_size==2 || iz52(2)) && copy_on() && !has_mtp) ||
++           (auto_rows && native101_ && iz52(2)));
+     const bool tune = sm && (T == 1 || verifying) && wide_rows(T) && hp.hc_lin && hp.n_embd == 3072 && hp.n_layer == 40 &&
+                       (opt.pp_size == 2 || iz52(1)) && opt.slots == 1 && ctx == 65536 && max_chunk == 2048;
+     cl_kernel k = kernel("ops", std::string(defs[act32 < 0]) +
+@@ -112,6 +119,9 @@
+       stream_write(L.hcl_write[1], T);
+     }
+     if (dbg_rows) dbg_row(T - 1);
++    // The early return in layer() skips the common DFlash feature hook.
++    // Capture after both residual writes, before the following layer reads x_.
++    if (dfl_) dfl_capture(L.il, T, Mp);
+   }
+   // hco_ = relu2(aq_ * up^T) * down^T (Hparams::ffn_relu2): the dense FFN, and the shared expert
+   void ffn_relu2(const GpuWeight& up, const GpuWeight& down, int T, int Mp, const char* nu, const char* nd) {
+diff --git a/zero/nemo_auto101.h b/zero/nemo_auto101.h
+new file mode 100644
+--- /dev/null
++++ b/zero/nemo_auto101.h
+@@ -0,0 +1,101 @@
++// Request-local draft selection. Included inside Engine. No prompt or decoded
++// text survives the request, and no routing decision is made on the peer rank.
++struct Auto101 {
++  enum Kind { Chat, Explain, Code, Table, English, Protected };
++  Kind kind=Chat;
++  bool on=false, fence_only=false, fenced=false, closed=false, in_call=false, tools=false;
++  int ticks=0, opens=0, closes=0, pauses=0, cost_stops=0, skipped=0, blocks=0;
++  int samples=0, budget=0, fallbacks=0, in_fence=0, outside=0, plain_n=0;
++  double plain_ms=0., win_ms=0., prepwork=0.;
++  int win_tokens=0;
++  static const char* label(Kind k) {
++    switch(k) {
++      case Code:return "code"; case English:return "english"; case Table:return "extract";
++      case Protected:return "protected"; case Explain:return "explain"; default:return "chat";
++    }
++  }
++  static bool mixed_output(const std::string& q) {
++    auto has=[&](const char* term){return q.find(term)!=std::string::npos;};
++    const bool delim=has("코드 블록") || has("코드블록") || has("코드 펜스") || has("code block") || has("fenced code");
++    const bool positive=has("작성해") || has("작성하") || has("구현해") || has("만들어") || has("짜 줘") || has("짜줘") ||
++                        has("작성한 뒤") || has("작성한 다음") || has("작성 후") || has("write ") || has("implement ");
++    const bool negative=has("작성하지") || has("설명만 해") || has("설명은 넣지") || has("설명 없이") || has("설명 금지") || has("without code") || has("no code");
++    return !negative && positive && (delim || has("설명") || has("explain")) && (has("설명") || has("원리") || has("explain") || has("다음,") || has("앞뒤"));
++  }
++  static Kind decide(std::string s, bool hard, bool prior_code) {
++    if(hard || s.empty())return Protected;
++    if(s.size()>24576)s=s.substr(0,8192)+"\n"+s.substr(s.size()-16384);
++    int letters=0, non_ascii=0;
++    for(char& c:s) {
++      if(c>='A' && c<='Z')c=char(c-'A'+'a');
++      if(c>='a' && c<='z')++letters;
++      if((unsigned char)c>=128)++non_ascii;
++    }
++    auto any=[&](std::initializer_list<const char*> ws){
++      for(auto w:ws)if(s.find(w)!=std::string::npos)return true;
++      return false;
++    };
++    bool explain=any({"설명","해설","해석","무슨 뜻","왜 ","이유","개념","리뷰","분석해","알려줘","설명만","explain","describe","review this","why "});
++    bool code=(prior_code && any({"오류","버그","고쳐","수정","변경","리팩","fix ","rewrite","patch ","refactor"})) || any({"코드","함수","파이썬","스크립트","명령어","유닛 테스트","테스트 코드","패치","쿼리","정규식","프로그래밍","버그","구현","코딩","python","javascript","typescript","powershell","gdscript","godot","c++","rust ","bash","sql ","html","class ","def ","function","snippet","script ","write code","code block","write a test","regex","diff --git","#!/","코틀린","쉘 ","shell ","코딩해"});
++    bool write=any({"작성","구현","수정","고쳐","고치","바꿔","코딩","추가해","만들","짜줘","짜 줘","리팩터","리팩토","패치해","반환해","코드만","코드로","함수만","스크립트로","명령어만","오류 고","write ","create ","implement","add a ","return only","fix ","patch ","rewrite ","build ","refactor","generate "});
++    if(code && mixed_output(s))return Code;
++    if(any({"작성하지","쓰지 말고","설명만","설명해주기만","수정하지","수정 없이","수정은 하지","코드 없이","코드는 빼","코드 빼고","코드를 쓰지","코드 작성 없이","코드는 쓰지","코드는 작성하지","no code","don't write","do not write","without code","explain only"}))return Explain;
++    if(code && write && !(explain && any({"수정한 코드","작성한 코드","작성된 코드","이 코드 설명","어떻게 작성","작성 방법","수정 방법","what does"})))return Code;
++    if(explain)return Explain;
++    if(any({"추출","골라","뽑아","extract ","return the first","return a json","return only the","json 배열","json array"}) &&
++       (any({"표","행","목록","csv","row ","table","값","json"}) || s.size()>1000))return Table;
++    if(non_ascii*3<letters && letters>=12)return English;
++    return Chat;
++  }
++  void begin(const std::string& q, bool hard, bool has_tools, bool prior) {
++    *this=Auto101{};
++    on=true;
++    kind=decide(q,hard,prior);
++    std::string lower=q;
++    for(char& c:lower)if(c>='A'&&c<='Z')c=char(c-'A'+'a');
++    fence_only=kind==Code && mixed_output(lower);
++    tools=has_tools;
++  }
++  void piece(const std::string& v,bool shown,bool call) {
++    if(!on)return;
++    in_call=call;
++    if(!shown || call)return;
++    for(char c:v) {
++      if(c!=char(96)){ ticks=0;continue; }
++      if(++ticks==3) {
++        ticks=0;
++        fenced=!fenced;
++        if(fenced)++opens;else {closed=true;++closes;}
++      }
++    }
++  }
++  bool want() const {
++    if(!on)return true;
++    if(in_call || kind==Protected || kind==Explain)return false;
++    if(fenced)return true;
++    if(tools || closed || fence_only)return false;
++    return kind==Code || kind==English || kind==Table;
++  }
++  // Time only the serial part of host steps. No new queue wait. Skip the
++  // first retry window if the drafter is slower than plain target steps.
++  void observe(int src,double elapsed,int accepted) {
++    if(!on || elapsed<=0. || elapsed>300.)return;
++    if(src==0) {
++      plain_ms=plain_n==0 ? elapsed : 0.85*plain_ms+0.15*elapsed;
++      ++plain_n;return;
++    }
++    if(src!=1 && src!=2)return;
++    ++samples;win_ms+=elapsed;win_tokens+=1+accepted;
++    if(samples>=12 && plain_n>=6) {
++      if(win_ms>1.08*plain_ms*win_tokens) {
++        budget=24;++cost_stops;
++      }
++      samples=0;win_ms=0.;win_tokens=0;
++    }
++  }
++  void report() const {
++    if(!on)return;
++    zlog::eprintf("AUTO101 kind=%s tools=%d mixed=%d open=%d close=%d q4_in=%d q4_out=%d gated=%d cost=%d retry=%d ko=%d fail=%d plain=%d\n",
++       label(kind),int(tools),int(fence_only),opens,closes,in_fence,outside,skipped,cost_stops,fallbacks,blocks,pauses,plain_n);
++  }
++} auto101_;
+--- a/tools/server_chat.h
++++ b/tools/server_chat.h
+@@ -784,6 +784,44 @@
+     const bool spec = (eng_.has_mtp || eng_.copy_on()) && !dsp_off;
+     if (spec && eng_.opt.slots==1) eng_.iz_copy_begin(int(P.size()), !want_lp && offered.size()==0);
+     const size_t V = eng_.hp.n_vocab;
++    // Configure after the prompt reuse phase. The routing state is never a
++    // part of a conversation snapshot. The model's KV and sampling stay intact.
++    if (spec && chonk_ && eng_.opt.slots==1 && eng_.s99_.cp &&
++        getenv("IZ101_AUTO") && atoi(getenv("IZ101_AUTO"))==1) {
++      std::string q;
++      bool have_last=false, prior=false;
++      for(size_t i=messages.size();i>0;--i) {
++        const auto& m=messages[i-1];
++        const auto& c=m["content"];
++        if(have_last) {
++          if(m["role"].str()=="assistant") {
++            const auto& a=c.as_string();
++            prior=a.find(std::string(3,char(96)))!=std::string::npos ||
++                  a.find("def ")!=std::string::npos || a.find("func ")!=std::string::npos;
++            break;
++          }
++          continue;
++        }
++        if(m["role"].str()!="user")continue;
++        have_last=true;
++        if(c.is_string())q=c.as_string();
++        else for(const auto& part:c.items())if(part["text"].is_string()){q+=part["text"].as_string();q+='\n';}
++      }
++      const bool protected_req = want_lp || force_tool_on || body["tool_choice"].str()=="required" ||
++        body["tool_choice"].is_object() || (!body["response_format"].is_null() && body["response_format"]["type"].str()!="text") ||
++        (messages.size() && messages[messages.size()-1]["role"].str()=="tool");
++      eng_.auto101_.begin(q,protected_req,offered.size()>0 && !no_calls,prior);
++      eng_.pair101();
++    }
++    if(spec && chonk_ && eng_.opt.slots==1 && eng_.has_mtp) {
++      auto& g=slots_[my_slot].dg;
++      const int prior=g.plain_left,prior_retry=g.retry;
++      const int reset=getenv("IZ98_RESET") ? atoi(getenv("IZ98_RESET")) : 0;
++      // Recover the exploration budget for independent queries, keeping warm kernels.
++      if(reset==1) { g.new_conversation(); g.retry=DraftGuard::kRetryNear; }
++      if(reset==2) { const int left=g.cold; g=DraftGuard{}; g.cold=left; }
++      zlog::eprintf("DB98 guard reset=%d before=%d retry=%d left=%d cold=%d\n",reset,prior,prior_retry,g.plain_left,g.cold);
++    }
+     std::vector<int> drafts;  // drafts processed by the last verification, checked against the next sampled tokens
+     size_t acc = 0;           // how many of them matched so far
+     std::vector<float> vrows; // logits of the verification rows
+@@ -1065,6 +1103,8 @@
+           ans_guard = kAnswerGuard;
+         }
+       }
++      if (eng_.probe98_ && spec && chonk_ && eng_.opt.slots==1)
++        eng_.db98_observe(t,!nemochonk::past_reasoning(text),took_forced || tok_.is_special(t));
+       bool draft_ok = false;  // t is an accepted draft: already processed by the model
+       if (!drafts.empty()) {
+         if (acc < drafts.size() && t == drafts[acc]) {
+@@ -1075,7 +1115,7 @@
+           cached_.push_back(t);
+         }
+         if (!draft_ok || acc == drafts.size()) {  // verification resolved
+-          eng_.verify_done((int)acc);
++          eng_.resolve100((int)acc);
+           drafts.clear();
+         }
+       }
+@@ -1102,6 +1142,8 @@
+         if (call_from != std::string::npos && text.find(tcc->close(), std::max(from, call_from)) != std::string::npos)
+           call_from = std::string::npos;
+       }
++      if (spec && chonk_ && eng_.opt.slots==1 && eng_.auto101_.on)
++        eng_.auto101_.piece(tok_.piece(t),nemochonk::past_reasoning(text),call_from!=std::string::npos);
+       bool hit_stop = false;
+       for (const auto& s : stops) {
+         // (cut at the match in the recent tail, not at an earlier copy of the stop string in the text)
+@@ -1201,7 +1243,7 @@
+       else
+         LOG_DBG("[%s] logits: sparse %ld / full %ld%s\n", id.c_str(), n_sparse, n_fullrow, why.c_str());
+     }
+-    if (!drafts.empty()) eng_.verify_done((int)acc);
++    if (!drafts.empty()) eng_.resolve100((int)acc);
+     if (spec && eng_.opt.slots==1) eng_.iz_copy_summary();  // the loop ended before all drafts were decided
+     const double gen_ms = ms_since(t_gen);
+     if (finish == "cancelled") {
+--- a/tools/server.cpp
++++ b/tools/server.cpp
+@@ -943,9 +943,13 @@
+       GenStep& g = *st[0];
+       g.crows.clear();
+       struct Undefer { Engine& e; ~Undefer() { e.defer_logits = false; } } undefer{eng_};
++      const auto a100=std::chrono::steady_clock::now();
+       if (g.max_drafts > 0) {
+-        g.drafts = eng_.mtp_draft(g.tok, g.max_drafts, hist(g.slot));
+-      }
++        g.drafts = eng_.route99(g.tok, g.max_drafts, hist(g.slot));
++        // Diagnostics: commit target-only steps while observing all draft positions.
++        if (eng_.probe98_ && eng_.watch98()==2) g.drafts.clear();
++      }
++      const auto b100=std::chrono::steady_clock::now();
+       if (!g.drafts.empty()) {
+         g.dflash = eng_.last_draft_dflash();
+         eng_.defer_logits = g.compact;
+@@ -975,6 +979,7 @@
+         eng_.compact_logits(1 + (int)g.drafts.size(), g.dmax, g.need, extra, g.crows);
+         g.rows.clear();
+       }
++      eng_.record100(a100,b100,(int)g.drafts.size());
+       return;
+     }
+     std::vector<int> sl;

@@ -1,0 +1,84 @@
+--- a/zero/nemo_auto101.h
++++ b/zero/nemo_auto101.h
+@@ -8,6 +8,19 @@
+   int samples=0, budget=0, fallbacks=0, in_fence=0, outside=0, plain_n=0;
+   double plain_ms=0., win_ms=0., prepwork=0.;
+   int win_tokens=0;
++  int trial=0, limit=7, switched=0, sample102[3]={}, out102[3]={};
++  double elapsed102[3]={};
++  // Local test only. One immutable mask per request, no API controls.
++  void select102(int n) {
++    int bits=0;
++    if (const auto* path=getenv("IZ102_LOCAL_AB")) {
++      std::ifstream input(path);
++      if(!(input>>bits) || bits<0 || bits>31) throw std::runtime_error("Invalid trial");
++    }
++    trial=bits;
++    if(bits&2) limit=n>=49152?3:n>=16384?5:7;
++    if(bits&16) switched=3;
++  }
+   static const char* label(Kind k) {
+     switch(k) {
+       case Code:return "code"; case English:return "english"; case Table:return "extract";
+@@ -85,6 +98,13 @@
+       ++plain_n;return;
+     }
+     if(src!=1 && src!=2)return;
++    if((trial&4) && !switched) {
++      elapsed102[src]+=elapsed; out102[src]+=1+accepted; ++sample102[src];
++      if(plain_n>=3 && sample102[src]>=3) {
++        if(elapsed102[src]>1.03*plain_ms*out102[src]) switched=src;
++        sample102[src]=out102[src]=0;elapsed102[src]=0.;
++      }
++    }
+     ++samples;win_ms+=elapsed;win_tokens+=1+accepted;
+     if(samples>=12 && plain_n>=6) {
+       if(win_ms>1.08*plain_ms*win_tokens) {
+@@ -95,6 +115,7 @@
+   }
+   void report() const {
+     if(!on)return;
++    zlog::eprintf("IZ102 mask=%d limit=%d switched=%d plain_ms=%.4f\n",trial,limit,switched,plain_ms);
+     zlog::eprintf("AUTO101 kind=%s tools=%d mixed=%d open=%d close=%d q4_in=%d q4_out=%d gated=%d cost=%d retry=%d ko=%d fail=%d plain=%d\n",
+        label(kind),int(tools),int(fence_only),opens,closes,in_fence,outside,skipped,cost_stops,fallbacks,blocks,pauses,plain_n);
+   }
+--- a/zero/engine_drafters.h
++++ b/zero/engine_drafters.h
+@@ -1497,8 +1497,10 @@
+   // extraction and English. Both tensor ranks get the same choice once.
+   bool native101_=false;
+   void pair101() {
++    auto101_.select102(s99_.prompt);
++    if(auto101_.trial&1)s99_.width=1;
+     const auto k=auto101_.kind;
+-    const bool native=k==Auto101::Chat || k==Auto101::Explain || k==Auto101::Protected;
++    const bool native=(auto101_.trial&8) || k==Auto101::Chat || k==Auto101::Explain || k==Auto101::Protected;
+     TpMirror share101(tp_front_!=nullptr, this,
+       [native](Engine& e){e.native101_=native;}, TpMirror::kNone,0);
+     native101_=native;
+@@ -1641,7 +1643,8 @@
+     }
+     if(auto101_.on) {
+       auto& a=auto101_;
+-      if(!a.want() || a.budget>0) {
++      cap=std::min(cap,a.limit);
++      if(a.switched || !a.want() || a.budget>0) {
+         if(a.budget>0 && --a.budget==0)++a.fallbacks;
+         ++a.skipped; f99_.hit=-1; ++s.skipped; return {};
+       }
+--- a/zero/engine_streams.h
++++ b/zero/engine_streams.h
+@@ -66,6 +66,13 @@
+     set_args(k, 0, x_, r0, rd, w, E, Mp, T, eps, dst, aq_, asc_, absum_, a32);
+     size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
+     if (tune && verifying) {
++      if (has_mtp && native101_ && auto_rows) {
++        static thread_local bool first102=true;
++        if (first102) {
++          zlog::eprintf("IZ102 verify256 rank=%d T=%d groups=%d\n",opt.tp_rank,T,T);
++          first102=false;
++        }
++      }
+       static std::once_flag noted;
+       std::call_once(noted, [] { zlog::eprintf("IZ_NEMO_VROW active for copy verification\n"); });
+     }

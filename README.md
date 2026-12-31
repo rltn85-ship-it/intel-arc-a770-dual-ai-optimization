@@ -2,6 +2,12 @@
 
 Experimental Strata and Hermes inference optimization on two Intel Arc A770 16 GB GPUs.
 
+## December 31 update
+
+[DBlaze verification on dual A770s](docs/M80-dblaze.md) · [43 measured requests](benchmarks/M80-dblaze.csv) · [test launcher](tools/inferzero_arc_m80.sh) · [patch series](docs/M80-dblaze.md#reproduce-the-experiment)
+
+For one 63,508-token coding task, the 256-thread verification path raised median decode from 53.11 to 60.10 tok/s with prefix reuse. With a fresh prompt, decode rose from 47.46 to 53.85 tok/s while time to the first visible character increased by 0.13 seconds. The candidate changed the generated import. This experiment left the automatic routing profile in service.
+
 ## December 30 update
 
 [InferZero tensor parallelism with fast compute and FP16 KV](docs/2026-12-30-inferzero-tp-hybrid.md) · [paired timings](benchmarks/2026-12-30-inferzero-tp-hybrid.csv) · [cumulative patch](patches/inferzero-arc/m66-tp-hybrid.patch) · [launch profiles](tools/inferzero_arc_tp_hybrid.sh)
